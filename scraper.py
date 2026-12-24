@@ -294,6 +294,7 @@ class YarmoukScraper:
 
             # استخراج الصفوف
             matched_course_desc = ""
+            recognized_report = False
             for table in tables:
                 rows = table.find_all("tr")
                 for row in rows:
@@ -303,10 +304,13 @@ class YarmoukScraper:
 
                     # استخراج الحقول بالترتيب
                     if cells[0] == "رمز المساق" or cells[4] == "الشعبة":
+                        recognized_report = True
                         continue
 
                     row_code = re.sub(r"\s+", "", cells[0]).upper()
                     row_number = cells[1].strip().upper()
+                    if re.fullmatch(r"[A-Z\u0621-\u064A]+", row_code) and re.fullmatch(r"\d+[A-Z\u0621-\u064A]?", row_number):
+                        recognized_report = True
                     if row_number != cre_no.upper() or (cre_code and row_code != cre_code):
                         continue
                     matched_course_desc = cells[2]
@@ -376,7 +380,15 @@ class YarmoukScraper:
                     error_message=f"المادة {display_code} ({matched_course_desc}) مطروحة، لكن الشعبة {sec_clean} غير موجودة."
                 )
 
-            # إذا لم يتم العثور على أي صف
+            # An unrecognized/error page is not proof that a course does not exist.
+            empty_markers = ("no data found", "no rows to display", "لا توجد بيانات", "لا توجد نتائج", "لم يتم العثور على بيانات")
+            page_text = soup.get_text(" ", strip=True).lower()
+            if not recognized_report and not any(marker in page_text for marker in empty_markers):
+                return CourseCheckResult(course_no=display_code, section_no=sec_clean,
+                                         course_name=course_name or display_code, raw_status="PARSE_ERROR",
+                                         error_message="لم يتم التعرف على جدول الشعب من استجابة الجامعة. أعد المحاولة؛ لم يتم تأكيد وجود الشعبة أو غيابها.")
+
+            # إذا لم يتم العثور على أي صف في تقرير صحيح
             return CourseCheckResult(
                 course_no=display_code,
                 section_no=sec_clean,

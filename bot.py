@@ -47,9 +47,11 @@ from scraper import (
     parse_course_symbol_and_num
 )
 
-from monitor import scan_courses, seat_details
+from monitor import scan_courses, seat_details, SUCCESS_STATES
+from incoming_audit import audit_incoming_update
 from security import redact, credential_cipher
 from runtime_lock import single_instance
+import student_extras
 
 # إعداد السجلات (Logging)
 logging.basicConfig(
@@ -215,19 +217,68 @@ async def check_user_rate_limit(update: Update, context: ContextTypes.DEFAULT_TY
     db.record_bot_user(uid, update.effective_user.username, update.effective_user.first_name)
 
 
-async def add_course_safely(update, context, course_no, section_no):
+async def add_course_safely(update, context, course_no, section_no, progress_message=None):
+    """Only a successful university check may create or resume a subscription."""
     uid = update.effective_user.id
     allowed, _, maximum = check_user_access(uid)
     if not allowed:
         await send_activation_required_message(update)
         return None
+
+    async def explain(text):
+        if progress_message:
+            await progress_message.edit_text(text, parse_mode=ParseMode.HTML)
+        else:
+            await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
+
+    existing = db.find_user_course(uid, course_no, section_no)
+    if (not existing or not existing["is_active"]) and db.get_user_course_count(uid) >= maximum:
+        await explain(f"⚠️ وصلت للحد الأقصى ({maximum}) من المواد المراقبة. أوقف مادة أولاً.")
+        return None
+    account = db.get_user_sis_account(uid)
     try:
-        return db.add_tracked_course(uid, update.effective_chat.id, course_no, course_no, section_no, max_courses=maximum)
+        checked = await scraper.check_course(course_no, section_no, user_session_data=account)
+    except Exception:
+        checked = CourseCheckResult(course_no, section_no, raw_status="ERROR", error_message="تعذر الاتصال بالجامعة حالياً.")
+    success = checked.raw_status in SUCCESS_STATES and not checked.error_message
+    if checked.raw_status.startswith("DEMO_") and not config.DEMO_MODE:
+        success = False
+    if not success:
+        missing = checked.raw_status in ("NOT_FOUND", "SECTION_NOT_FOUND")
+        if existing:
+            if missing:
+                db.pause_missing_course(existing["id"], uid, checked.raw_status)
+            else:
+                db.record_course_error(existing["id"], checked.raw_status)
+        title = "❌ <b>المادة أو الشعبة غير موجودة في نتيجة الجامعة.</b>" if missing else "⚠️ <b>تعذر التحقق من الشعبة حالياً.</b>"
+        detail = html.escape(checked.error_message or "لم يتم تأكيد وجود الشعبة من الجامعة.")
+        note = "لم تتم إضافة الشعبة أو تفعيل مراقبتها. تأكد من الرمز ورقم الشعبة وحساب SIS ثم أعد المحاولة."
+        if existing:
+            note = ("تم إيقاف المراقبة مع الاحتفاظ بالسجل والبيانات السابقة؛ لم يتم حذف المادة." if missing else
+                    "المادة المحفوظة ونتيجتها السابقة بقيتا كما هما؛ لم يتم حذفها أو تفعيل مراقبة جديدة.")
+        await explain(f"{title}\n\n{detail}\n\n{note}")
+        return None
+    # Permissions/account selection may change while the network request is in flight.
+    allowed, _, maximum = check_user_access(uid)
+    if not allowed:
+        await send_activation_required_message(update)
+        return None
+    current_account = db.get_user_sis_account(uid)
+    if (current_account or {}).get("student_id") != (account or {}).get("student_id"):
+        await explain("تغيّر حساب SIS أثناء الفحص. أعد المحاولة؛ لم تتم إضافة المادة.")
+        return None
+    try:
+        saved = db.add_tracked_course(uid, update.effective_chat.id, course_no,
+                                      checked.course_name or course_no, section_no, max_courses=maximum)
     except ValueError as exc:
         if str(exc) != "COURSE_LIMIT_REACHED":
             raise
-        await update.effective_message.reply_text(f"⚠️ وصلت للحد الأقصى ({maximum}) من المواد المراقبة. أوقف مادة أولاً.")
+        await explain(f"⚠️ وصلت للحد الأقصى ({maximum}) من المواد المراقبة. أوقف مادة أولاً.")
         return None
+    db.update_course_status(saved["id"], checked.capacity, checked.registered, checked.available_seats,
+                            checked.raw_status, course_name=checked.course_name)
+    saved["_check_result"] = checked
+    return saved
 
 
 def format_remaining_time(expires_at_val: Any) -> str:
@@ -392,6 +443,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "• تخصص <b>Fintech</b> والمواد العامة تعمل تلقائياً بدون تسجيل.\n"
         "• لباقي التخصصات، يرجى <b>ربط حسابك الجامعي (SIS)</b> بالزر أدناه لمراقبة مواد خطتك بدقة.\n\n"
         "⏱️ يمكن الرد مباشرة أثناء إضافة المواد وربط الحساب؛ يوجد حد للطلبات المتكررة.\n\n"
+        "ℹ️ تُرسل الرسائل والملفات والأزرار لإدارة البوت للدعم؛ تُحجب مدخلات SIS وكلمات المرور ورموز التحقق.\n\n"
         "👇 <b>اختر للبدء:</b>"
     )
 
@@ -413,6 +465,11 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         ],
         [
             InlineKeyboardButton(sis_btn_text, callback_data="btn_sis_menu")
+        ],
+        [
+            InlineKeyboardButton("👥 حساباتي", callback_data="x_accounts"),
+            InlineKeyboardButton("📊 العلامات", callback_data="x_grades_menu"),
+            InlineKeyboardButton("📝 تسجيل المواد", callback_data="x_reg_menu")
         ]
     ]
 
@@ -596,7 +653,7 @@ async def receive_course_no(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     context.user_data["course_no"] = course_no
 
     await update.message.reply_text(
-        f"✅ <b>المادة:</b> <code>{html.escape(course_no)}</code>\n\n"
+        f"📝 <b>رمز المادة المدخل:</b> <code>{html.escape(course_no)}</code> (بانتظار التحقق من الجامعة)\n\n"
         "📝 <b>الخطوة 2 من 2:</b> أرسل <b>رقم الشعبة</b> (مثال: <code>1</code> أو <code>2</code>):",
         parse_mode=ParseMode.HTML
     )
@@ -616,7 +673,7 @@ async def receive_section_no(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     text = update.message.text.strip()
     section_no = text
-    if not section_no.isdigit() or len(section_no) > 3:
+    if not section_no.isdecimal() or len(section_no) > 3 or int(section_no) < 1:
         await update.message.reply_text(
             "⚠️ رقم الشعبة يجب أن يكون رقماً (مثال: <code>1</code> أو <code>2</code>):",
             parse_mode=ParseMode.HTML
@@ -628,28 +685,16 @@ async def receive_section_no(update: Update, context: ContextTypes.DEFAULT_TYPE)
     course_no = context.user_data.get("course_no", "UNKNOWN")
     user = update.effective_user
 
-    saved_course = await add_course_safely(update, context, course_no, section_no)
-    if not saved_course:
-        return ConversationHandler.END
-
     wait_msg = await update.message.reply_text(
-        f"⏳ جاري فحص الشعبة <b>{html.escape(section_no)}</b> للمادة <b>{html.escape(course_no)}</b>...",
+        f"⏳ جاري التحقق من وجود الشعبة <b>{html.escape(section_no)}</b> للمادة <b>{html.escape(course_no)}</b> قبل تفعيل المراقبة...",
         parse_mode=ParseMode.HTML
     )
-
-    user_session_data = db.get_user_sis_account(user_id)
-    res: CourseCheckResult = await scraper.check_course(course_no, section_no, user_session_data=user_session_data)
-
-    real_name = res.course_name if res.course_name else course_no
-    db.update_course_status(
-        course_id=saved_course["id"],
-        capacity=res.capacity,
-        registered=res.registered,
-        available_seats=res.available_seats,
-        last_status=res.raw_status,
-        notified=1 if res.is_available else 0,
-        course_name=real_name
-    )
+    saved_course = await add_course_safely(update, context, course_no, section_no, progress_message=wait_msg)
+    if not saved_course:
+        context.user_data.clear()
+        return ConversationHandler.END
+    res = saved_course["_check_result"]
+    real_name = res.course_name or course_no
 
     u_info = f"{html.escape(user.full_name if user else 'طالب')} (@{user.username if user and user.username else 'بدون'}) [<code>{user_id}</code>]"
     await send_to_log_channel(
@@ -662,18 +707,7 @@ async def receive_section_no(update: Update, context: ContextTypes.DEFAULT_TYPE)
         user_id=user_id
     )
 
-    if res.error_message:
-        # Preserve the subscription and retry transient errors in the background.
-        msg = (
-            "⚠️ <b>تعذر تأكيد حالة الشعبة حالياً.</b>\n\n"
-            f"{html.escape(res.error_message)}\n\n"
-            "تم حفظ المادة للمراقبة والمحاولة مجدداً؛ يمكنك تصحيح الرمز أو حذفها من قائمتك.\n\n"
-            f"🔍 <b>المدخل:</b> <code>{html.escape(course_no)}</code> - شعبة <code>{html.escape(section_no)}</code>\n\n"
-            "💡 <b>تأكد من:</b>\n"
-            "• صحة رمز المادة ورقم الشعبة.\n"
-            "• ربط حساب SIS إذا كانت المادة خاصة بتخصصك وكليتك (غير مشتركة)."
-        )
-    elif res.is_available:
+    if res.is_available:
         msg = (
             "🎉 <b>يوجد مقاعد شاغرة الآن!</b>\n\n"
             f"📚 <b>المادة:</b> {html.escape(real_name)} (<code>{html.escape(res.course_no)}</code>)\n"
@@ -1045,7 +1079,10 @@ async def list_courses_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         status_icon = "🟢" if c["is_active"] else "⏸️"
         seat_status = f"({c['registered']}/{c['capacity']})" if c['capacity'] > 0 else ""
         avail_badge = (f"🔥 متوفر {c['available_seats']} مقعد!" if c['available_seats'] > 0 else "ممتلئة 🔒") if c["last_status"] in ("OPEN", "CLOSED", "DEMO_OPEN", "DEMO_CLOSED") else "غير مؤكدة"
-        if c.get("last_error"):
+        if c.get("last_error") in ("NOT_FOUND", "SECTION_NOT_FOUND"):
+            avail_badge = "❌ المادة أو الشعبة غير موجودة في آخر فحص؛ المراقبة متوقفة"
+            seat_status = ""
+        elif c.get("last_error"):
             avail_badge += " — ⚠️ تعذر آخر فحص؛ البيانات السابقة قديمة"
         if c["last_status"].startswith("DEMO_"):
             avail_badge += " (محاكاة)"
@@ -1961,93 +1998,67 @@ async def admin_stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         await update.message.reply_text(text, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
 
 
+async def configure_log_destination(update, context, target):
+    message = update.effective_message
+    try:
+        chat = await context.bot.get_chat(target)
+        if chat.type == "private" and chat.id != update.effective_user.id:
+            await message.reply_text("اختر قناة أو مجموعة، أو استخدم /setlog me لاستلام السجلات في حسابك.")
+            return
+        # Validate posting access before replacing the existing destination.
+        await context.bot.send_message(chat_id=chat.id,
+                                       text="✅ تم اختبار وجهة السجلات. ستصل هنا الرسائل والملفات والأزرار الواردة للبوت، مع حجب مدخلات SIS وكلمات المرور وOTP.")
+        db.set_setting("log_channel_id", str(chat.id))
+    except Exception as exc:
+        logger.warning("Cannot configure audit destination (%s)", type(exc).__name__)
+        await message.reply_text("تعذر ربط وجهة السجلات. أضف البوت إلى القناة/المجموعة وامنحه صلاحية إرسال الرسائل، ثم تأكد من اليوزر أو الآيدي. الوجهة السابقة لم تتغير.")
+        return
+    await message.reply_text(f"✅ تم ربط السجلات بنجاح. معرف الوجهة: {chat.id}")
+
+
 async def admin_setlog_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """أمر تعيين قناة السجلات الخاصة: /setlog [channel_id] أو إرسال الأمر مباشرة في القناة"""
-    user_id = update.effective_user.id if update.effective_user else 0
-    chat_id = update.effective_chat.id
-    chat_type = update.effective_chat.type
-
-    # إذا تم إرسال الأمر داخل قناة أو قروب
-    if chat_type in ["channel", "group", "supergroup"]:
-        db.set_setting("log_channel_id", str(chat_id))
-        try:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=(
-                    f"✅ <b>تم تعيين هذه القناة كـ قناة سجلات خاصة بالبوت بنجاح!</b>\n\n"
-                    f"🆔 معرف القناة (Log Channel ID): <code>{chat_id}</code>\n"
-                    "⚡ سيقوم البوت بإرسال كافة محادثات وسجلات المستخدمين وتنبيهات الشواغر هنا فورياً."
-                ),
-                parse_mode=ParseMode.HTML
-            )
-        except Exception as e:
-            logger.error(f"Error sending confirmation in channel: {e}")
+    """Only the identified bot owner may redirect user conversation logs."""
+    message = update.effective_message
+    user = update.effective_user
+    if not user or not is_owner(user.id):
+        await message.reply_text("⛔ ربط السجلات خاص بمالك البوت. للقنوات: اربط القناة من المحادثة الخاصة مع البوت عبر /setlog @channel أو /setlog -100...")
         return
-
-    if not is_owner(user_id):
-        await update.message.reply_text("⛔ هذا الأمر خاص بمالك البوت الأساسي (Owner) فقط!")
+    if update.callback_query:
+        await update.callback_query.answer()
+    if context.args:
+        target = context.args[0].strip()
+        target = str(user.id) if target.lower() == "me" else target
+        if not re.fullmatch(r"-?\d+|@[A-Za-z0-9_]{5,}", target):
+            await message.reply_text("استخدم /setlog @channel_username أو /setlog -1001234567890، أو /setlog me.")
+            return
+        await configure_log_destination(update, context, int(target) if target.lstrip("-").isdigit() else target)
         return
-
-    if context.args and len(context.args) > 0:
-        target_ch = context.args[0].strip()
-        if target_ch.lower() == "me":
-            target_ch = str(user_id)
-        db.set_setting("log_channel_id", target_ch)
-        await update.message.reply_text(
-            f"✅ <b>تم تعيين وجهة السجلات بنجاح!</b>\n\n"
-            f"🆔 المعرف: <code>{target_ch}</code>\n"
-            "⚡ سيقوم البوت بإرسال كافة محادثات الطلاب والأنشطة والتنبيهات فورياً إلى هذه الوجهة.",
-            parse_mode=ParseMode.HTML
-        )
-    else:
-        current_ch = db.get_setting("log_channel_id", config.LOG_CHANNEL_ID) or "غير محددة بعد"
-        
-        keyboard = [
-            [
-                InlineKeyboardButton(
-                    "📢 إضافة البوت لقناتك كمشرف (بضغطة واحدة)",
-                    url="https://t.me/yu_c0urses_bot?startchannel=botadmin&admin=post_messages+edit_messages+delete_messages"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "👥 إضافة البوت لقروبك كمشرف (بضغطة واحدة)",
-                    url="https://t.me/yu_c0urses_bot?startgroup=botadmin&admin=post_messages+edit_messages+delete_messages"
-                )
-            ],
-            [
-                InlineKeyboardButton("📥 استلام السجلات هنا في الخاص مباشرة", callback_data="btn_setlog_me")
-            ],
-            [
-                InlineKeyboardButton("🗑️ إلغاء ربط السجلات", callback_data="btn_unsetlog")
-            ],
-            [
-                InlineKeyboardButton("🔙 لوحة التحكم", callback_data="btn_admin_panel")
-            ]
-        ]
-        reply_markup = InlineKeyboardMarkup(keyboard)
-
-        await update.message.reply_text(
-            "📋 <b>لوحة إعداد قناة/مجموعة السجلات (Log Channel):</b>\n\n"
-            f"📌 <b>الجهة المربوطة حالياً:</b> <code>{current_ch}</code>\n\n"
-            "⚡ <b>اختر الطريقة الأنسب لك لاستلام سجلات ومحادثات الطلاب:</b>\n"
-            "1️⃣ <b>زر القناة أعلاه:</b> سيقوم بإضافة البوت لقناتك فوراً مع كافة الصلاحيات بدون أخطاء.\n"
-            "2️⃣ <b>زر القروب أعلاه:</b> لإنشاء قروب خاص بك والبوت بضغطة زر.\n"
-            "3️⃣ <b>في الخاص مباشرة:</b> إذا أردت أن تصلك محادثات وسجلات الطلاب هنا في المحادثة الخاصة مع البوت مباشرة!",
-            reply_markup=reply_markup,
-            parse_mode=ParseMode.HTML
-        )
+    if update.effective_chat.type in ("group", "supergroup"):
+        await configure_log_destination(update, context, update.effective_chat.id)
+        return
+    current = db.get_setting("log_channel_id", config.LOG_CHANNEL_ID) or "غير محددة"
+    username = context.bot.username
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📢 إضافة البوت إلى قناة", url=f"https://t.me/{username}?startchannel=logs&admin=post_messages")],
+        [InlineKeyboardButton("👥 إضافة البوت إلى مجموعة", url=f"https://t.me/{username}?startgroup=logs")],
+        [InlineKeyboardButton("📥 استلام السجلات في الخاص", callback_data="btn_setlog_me")],
+        [InlineKeyboardButton("⏹️ إيقاف السجلات", callback_data="btn_unsetlog")],
+    ])
+    await message.reply_text(
+        f"📋 وجهة السجلات الحالية: {current}\n\n"
+        "1. أضف البوت إلى القناة أو المجموعة، وامنحه صلاحية النشر في القناة.\n"
+        "2. في الخاص مع البوت أرسل /setlog @channel_username أو /setlog -1001234567890.\n"
+        "للمجموعة يمكنك أيضاً إرسال /setlog داخلها من حساب المالك (بدون إخفاء الهوية).\n\n"
+        "يشمل السجل الرسائل والملفات والأزرار. تُحجب مدخلات SIS وكلمات المرور ورموز التحقق.",
+        reply_markup=keyboard)
 
 
 async def admin_unsetlog_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """إلغاء ربط قناة السجلات: /unsetlog"""
-    user_id = update.effective_user.id if update.effective_user else 0
-    if not is_owner(user_id):
-        await update.message.reply_text("⛔ هذا الأمر خاص بمالك البوت الأساسي (Owner) فقط!")
+    if not update.effective_user or not is_owner(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ إيقاف السجلات خاص بمالك البوت.")
         return
-
     db.set_setting("log_channel_id", "")
-    await update.message.reply_text("🗑️ تم إلغاء ربط قناة السجلات بنجاح.", parse_mode=ParseMode.HTML)
+    await update.effective_message.reply_text("⏹️ تم إيقاف إرسال السجلات.")
 
 
 async def start_tracking_from_text(update, context):
@@ -2067,34 +2078,6 @@ async def handle_general_text_and_activation(update: Update, context: ContextTyp
     # Never copy arbitrary user text: it may contain a password or verification code.
     if re.search(r"YU-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}", text, re.IGNORECASE):
         await process_activation_key(update, context, update.effective_user, text)
-
-
-async def handle_general_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """إعادة توجيه أي وسائط (صور، فويس، ملفات) يرسلها الطلاب إلى قناة السجلات"""
-    if not update.message:
-        return
-    user = update.effective_user
-    user_id = user.id if user else 0
-    u_info = f"{html.escape(user.full_name if user else 'طالب')} (@{user.username if user and user.username else 'بدون'}) [<code>{user_id}</code>]"
-    
-    channel_id = db.get_setting("log_channel_id", config.LOG_CHANNEL_ID)
-    if not channel_id or str(update.effective_chat.id) == str(channel_id):
-        return
-    
-    try:
-        cid = int(channel_id) if str(channel_id).lstrip("-").isdigit() else channel_id
-        await send_to_log_channel(
-            context,
-            f"📎 <b>وسائط/ملف وارد من طالب:</b>\n👤 <b>المرسل:</b> {u_info}",
-            user_id=user_id
-        )
-        await context.bot.forward_message(
-            chat_id=cid,
-            from_chat_id=update.effective_chat.id,
-            message_id=update.message.message_id
-        )
-    except Exception as e:
-        logger.error(f"Error forwarding media to log channel: {e}")
 
 
 # ==========================================
@@ -2441,7 +2424,10 @@ async def callback_query_router(update: Update, context: ContextTypes.DEFAULT_TY
                 course["course_name"],
                 user_session_data=user_session_data
             )
-            db.update_course_status(course_id, res.capacity, res.registered, res.available_seats, res.raw_status)
+            if res.raw_status in ("NOT_FOUND", "SECTION_NOT_FOUND"):
+                db.pause_missing_course(course_id, user_id, res.raw_status)
+            else:
+                db.update_course_status(course_id, res.capacity, res.registered, res.available_seats, res.raw_status)
             alert_text = res.error_message or ("الشواغر: " + seat_details(res))
             await query.answer(alert_text, show_alert=True)
             await list_courses_handler(update, context)
@@ -2493,6 +2479,7 @@ async def on_bot_started(application):
     _bot_ready = True
     _last_scan_finished = time.monotonic()
     _last_scan_ok = True
+    logger.info("✅ تم تأكيد اتصال تيليجرام للبوت @%s", application.bot.username)
 
 
 async def on_bot_stopped(application):
@@ -2537,6 +2524,7 @@ def build_application() -> Application:
     )
 
     # نظام التقييد والحد من الضغط والسبام (مهلة 5 ثوانٍ بين الرسائل والأوامر)
+    application.add_handler(TypeHandler(Update, audit_incoming_update), group=-2)
     application.add_handler(TypeHandler(Update, check_user_rate_limit), group=-1)
 
     # تسجيل المعالجات (Handlers)
@@ -2570,7 +2558,6 @@ def build_application() -> Application:
 
     application.add_handler(CallbackQueryHandler(callback_query_router))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_general_text_and_activation))
-    application.add_handler(MessageHandler(filters.PHOTO | filters.VOICE | filters.AUDIO | filters.Document.ALL | filters.Sticker.ALL, handle_general_media))
 
     # جدولة دورة الفحص الدوري في الخلفية
     job_queue = application.job_queue
@@ -2579,6 +2566,9 @@ def build_application() -> Application:
         interval=config.CHECK_INTERVAL_SECONDS,
         first=5
     )
+
+    # إضافات: حسابات متعددة + العلامات + تسجيل المواد
+    student_extras.setup(application, check_access=check_user_access)
 
     # تسجيل معالج الأخطاء العام
     application.add_error_handler(global_error_handler)
@@ -2605,14 +2595,14 @@ def main() -> None:
     application = build_application()
 
     print("=" * 60)
-    print("🚀 تم تشغيل بوت مراقبة شواغر جامعة اليرموك بنجاح!")
+    print("⏳ تم تجهيز البوت؛ جاري تأكيد الاتصال بتيليجرام...")
     print(f"⏱️ الفحص الدوري يعمل كل {config.CHECK_INTERVAL_SECONDS} ثوانٍ.")
     print(f"🎯 وضع التشغيل: {'تجريبي (Demo Mode)' if config.DEMO_MODE else 'حي مباشر (Live SIS)'}")
     print(f"🔐 نظام مفاتيح التفعيل: {'مُفعل 🔒' if config.REQUIRE_ACTIVATION else 'معطل'}")
     print(f"👑 معرفات الأدمن: {config.ADMIN_IDS if config.ADMIN_IDS else 'لم يتم تعيين ADMIN_ID في .env'}")
     print("=" * 60)
 
-    application.run_polling(drop_pending_updates=False, bootstrap_retries=5)
+    application.run_polling(drop_pending_updates=False, bootstrap_retries=5, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":

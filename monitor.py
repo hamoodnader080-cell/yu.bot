@@ -93,7 +93,10 @@ async def scan_courses(context, db, scraper, check_access, send_log):
         if (current_account or {}).get("student_id") != (old or {}).get("student_id"):
             return
         if result.raw_status not in SUCCESS_STATES or result.error_message:
-            db.record_course_error(course["id"], result.raw_status)
+            if result.raw_status in ("NOT_FOUND", "SECTION_NOT_FOUND"):
+                db.pause_missing_course(course["id"], course["user_id"], result.raw_status)
+            else:
+                db.record_course_error(course["id"], result.raw_status)
             return
 
         opened = result.is_available

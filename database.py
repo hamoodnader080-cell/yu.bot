@@ -431,6 +431,18 @@ def init_db() -> None:
                 if name not in [row[1] for row in cursor.fetchall()]:
                     cursor.execute(f"ALTER TABLE tracked_courses ADD COLUMN {name} {sql_type}")
         _migrate_credentials(cursor, is_pg)
+        # Older versions saved missing sections as active subscriptions. Keep their
+        # rows/history, but require a fresh successful check before resuming them.
+        cursor.execute("""
+            UPDATE tracked_courses
+            SET is_active = 0,
+                last_error = CASE WHEN last_error IN ('NOT_FOUND', 'SECTION_NOT_FOUND')
+                                  THEN last_error ELSE last_status END
+            WHERE is_active = 1 AND (
+                last_error IN ('NOT_FOUND', 'SECTION_NOT_FOUND') OR
+                last_status IN ('NOT_FOUND', 'SECTION_NOT_FOUND')
+            )
+        """)
 
 
 # ==========================================
@@ -663,6 +675,15 @@ def add_tracked_course(
         return dict(row) if row else {}
 
 
+def find_user_course(user_id: int, course_no: str, section_no: str) -> Optional[Dict[str, Any]]:
+    """Find a saved course without inserting or reactivating it."""
+    with get_db_cursor() as (cursor, is_pg):
+        sql = "SELECT * FROM tracked_courses WHERE user_id = ? AND REPLACE(UPPER(course_no), ' ', '') = ? AND LTRIM(section_no, '0') = ? ORDER BY id LIMIT 1"
+        cursor.execute(_format_sql(sql, is_pg), (user_id, course_no.upper().replace(" ", ""), str(section_no).lstrip("0")))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
 def get_user_courses(user_id: int, active_only: bool = False) -> List[Dict[str, Any]]:
     """جلب قائمة المواد الخاصة بمستخدم معين"""
     with get_db_cursor() as (cursor, is_pg):
@@ -731,6 +752,15 @@ def update_course_status(
 def record_course_error(course_id: int, status: str) -> None:
     with get_db_cursor() as (cursor, is_pg):
         cursor.execute(_format_sql("UPDATE tracked_courses SET last_error = ?, last_checked_at = CURRENT_TIMESTAMP WHERE id = ?", is_pg), (status, course_id))
+
+
+def pause_missing_course(course_id: int, user_id: int, status: str) -> None:
+    """Preserve the row and last successful data, but stop polling a missing section."""
+    if status not in ("NOT_FOUND", "SECTION_NOT_FOUND"):
+        raise ValueError("Only a confirmed missing course/section can be paused here.")
+    with get_db_cursor() as (cursor, is_pg):
+        sql = "UPDATE tracked_courses SET is_active = 0, last_error = ?, last_checked_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?"
+        cursor.execute(_format_sql(sql, is_pg), (status, course_id, user_id))
 
 
 def stop_tracking_course(course_id: int, user_id: int) -> bool:
