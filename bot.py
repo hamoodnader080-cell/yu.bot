@@ -468,8 +468,6 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         ],
         [
             InlineKeyboardButton("👥 حساباتي", callback_data="x_accounts"),
-            InlineKeyboardButton("📊 العلامات", callback_data="x_grades_menu"),
-            InlineKeyboardButton("📝 تسجيل المواد", callback_data="x_reg_menu")
         ]
     ]
 
