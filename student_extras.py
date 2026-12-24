@@ -320,6 +320,45 @@ def page_url(page_key, session_id):
     return f"{BASE}/ords/r/sis/sis/{page_key}?session={session_id}"
 
 
+def _with_session(url, session_id):
+    """يحط رقم الجلسة الحالي بالرابط (ويستبدل القديم إذا موجود)."""
+    if not url:
+        return url
+    if not session_id:
+        return url
+    p = urllib.parse.urlsplit(url)
+    q = urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+    q = [(k, v) for k, v in q if k != "session"]
+    q.append(("session", str(session_id)))
+    return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, urllib.parse.urlencode(q), ""))
+
+
+def _nav_links(html_text):
+    """روابط القائمة الجانبية/الأزرار من الصفحة: [(نص الرابط, href)] — بدون تكرار."""
+    out, seen = [], set()
+    try:
+        soup = BeautifulSoup(html_text or "", "html.parser")
+    except Exception:
+        return out
+    for a in soup.find_all("a", href=True):
+        href = (a.get("href") or "").strip()
+        if not href or href.startswith("#") or href.lower().startswith("javascript"):
+            continue
+        if "/ords/" not in href and "?p=" not in href and "/r/" not in href:
+            continue
+        t = re.sub(r"\s+", " ", a.get_text(" ", strip=True))[:80]
+        if not t:
+            continue
+        full = urllib.parse.urljoin(BASE + "/", href)
+        path = urllib.parse.unquote(urllib.parse.urlparse(full).path or "")
+        sig = (t, path)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append((t, href))
+    return out
+
+
 _ATTR_RE = re.compile(r"""([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
 
 
@@ -615,11 +654,45 @@ def _load_pages_map():
         return {}
 
 
+def _open_url(pm, key, sid):
+    """رابط فتح الصفحة: من الرابط المحفوظ بالخريطة إذا موجود، وإلا من رقم/اسم الصفحة."""
+    info = (pm or {}).get(str(key)) if isinstance(pm, dict) else None
+    u = (info or {}).get("url") if isinstance(info, dict) else ""
+    if u:
+        return _with_session(u, sid)
+    return page_url(key, sid)
+
+
+def _probe_page_url(session, url, session_id, key=""):
+    """يفتح رابط صفحة ويقرأها فقط إذا طلعت صفحة حقيقية (مش تسجيل دخول/صفحة خطأ)."""
+    try:
+        r = session.get(_with_session(url, session_id), timeout=TIMEOUT)
+    except Exception:
+        return None
+    if r.status_code != 200 or _is_login_wall(r.text):
+        return None
+    pg = ApexPage(r.text, r.url, str(key))
+    title = (pg.title or "").strip()
+    low = title.lower()
+    if "sorry" in low and ("available" in low or "page" in low):
+        return None
+    return {
+        "title": title,
+        "url": r.url,
+        "path": urllib.parse.unquote(urllib.parse.urlparse(r.url).path or ""),
+        "head": pg.body_text[:300],
+        "buttons": [t for _, t in pg.requests if t][:8],
+        "items": list(pg.form_items().keys())[:30],
+        "has_table": "<table" in r.text.lower(),
+    }
+
+
 def discover_pages(session, session_id):
-    """يمشي على صفحات التطبيق (1..33) ويرجع خريطة: رقم -> عنوان/أزرار/عناصر."""
+    """يمشي على صفحات التطبيق (1..33) + روابط القائمة الجانبية، ويرجع خريطة: مفتاح -> عنوان/رابط/أزرار."""
     from concurrent.futures import ThreadPoolExecutor
 
     cookies = session.cookies.get_dict()
+    nav = []
 
     def one(n):
         s = requests.Session()
@@ -635,8 +708,15 @@ def discover_pages(session, session_id):
         if _is_login_wall(r.text):
             return "EXPIRED"
         pg = ApexPage(r.text, r.url, str(n))
+        title = (pg.title or "").strip()
+        low = title.lower()
+        # صفحات «Sorry, this page isn't available» مش صفحات حقيقية — نتجاهلها
+        if "sorry" in low and ("available" in low or "page" in low):
+            return None
+        if n == 1:
+            nav[:] = _nav_links(r.text)
         return {str(n): {
-            "title": pg.title,
+            "title": title,
             "url": r.url,
             "path": urllib.parse.unquote(urllib.parse.urlparse(r.url).path or ""),
             "head": pg.body_text[:300],
@@ -652,7 +732,43 @@ def discover_pages(session, session_id):
                 return None
             if res:
                 out.update(res)
+    # روابط القائمة الجانبية: أسماء الصفحات العربية (مثل «استطلاع العلامات») غالباً مو من أرقام 1..33
+    _add_nav_pages(out, nav, session_id)
     return out
+
+
+def _add_nav_pages(pm, links, session_id):
+    """يضيف روابط القائمة الجانبية للخريطة (بدون طلب زيادة) حتى ينعرف عنوان الصفحة من نص الرابط."""
+    seen_paths = set()
+    for info in pm.values():
+        p = str(info.get("path") or "").rstrip("/")
+        if p:
+            seen_paths.add(p)
+    for text, href in links or []:
+        try:
+            full = urllib.parse.urljoin(BASE + "/", href)
+            path = urllib.parse.unquote(urllib.parse.urlparse(full).path or "").rstrip("/")
+        except Exception:
+            continue
+        if not path or path in seen_paths:
+            continue
+        seen_paths.add(path)
+        key = path.rsplit("/", 1)[-1] or ""
+        if not key or key in pm:
+            key = f"nav{len(pm) + 1}"
+            while key in pm:
+                key += "x"
+        pm[key] = {
+            "title": text[:100],
+            "url": _with_session(full, session_id),
+            "path": path,
+            "head": "",
+            "buttons": [],
+            "items": [],
+            "has_table": False,
+            "nav": True,
+        }
+    return pm
 
 
 def get_pages_map(session, session_id, refresh=False):
@@ -728,8 +844,65 @@ def classify_pages(pm):
     return grades, reg
 
 
+_ALIASES = {
+    "grades": ("إستطلاع-العلامات", "استطلاع-العلامات", "استطلاع العلامات",
+               "العلامات", "علامات", "grades"),
+    "reg": ("تسجيل-المواد", "تسجيل المواد", "تسجيل-المساقات", "التسجيل", "registration"),
+}
+
+
+def _probe_aliases(session, sid, want, pm):
+    """يجرّب أسماء الصفحات المعروفة (عربية/إنجليزية) إذا ما ظهرت بالخريطة."""
+    words = _GRADES_TITLES if want == "grades" else _REG_TITLES
+    for slug in _ALIASES.get(want, ()):
+        info = _probe_page_url(session, page_url(slug, sid), sid, slug)
+        if not info:
+            continue
+        title = str(info.get("title") or "")
+        if any(w in title for w in words) or any(w in slug for w in words):
+            pm[slug] = info
+            return slug
+    return None
+
+
+def _probe_from_home(session, sid, want, pm):
+    """يفتح الرئيسية ويلاقي رابط الصفحة المطلوبة من القائمة الجانبية (النص مكتوب عليه)."""
+    words = _GRADES_TITLES if want == "grades" else _REG_TITLES
+    home_urls = []
+    info1 = pm.get("1") if isinstance(pm.get("1"), dict) else None
+    if info1 and info1.get("url"):
+        home_urls.append(info1["url"])
+    home_urls.append(page_url(1, sid))
+    htmls = []
+    for u in home_urls[:2]:
+        try:
+            r = session.get(_with_session(u, sid), timeout=TIMEOUT)
+            if r.status_code == 200 and not _is_login_wall(r.text):
+                htmls.append(r.text)
+        except Exception:
+            pass
+    for h in htmls:
+        for text, href in _nav_links(h):
+            if not any(w in text for w in words):
+                continue
+            full = urllib.parse.urljoin(BASE + "/", href)
+            path = urllib.parse.unquote(urllib.parse.urlparse(full).path or "").rstrip("/")
+            key = path.rsplit("/", 1)[-1] if path else ""
+            if not key:
+                key = f"nav{len(pm) + 1}"
+            info = _probe_page_url(session, full, sid, key)
+            if not info:
+                continue
+            # نتأكد إنها فعلاً صفحة الصفحة المطلوبة (مو صفحة إشعارات/خطأ)
+            if any(n in str(info.get("title") or "") for n in _PAGE_NOISE):
+                continue
+            pm[key] = info
+            return key
+    return None
+
+
 def _resolve_pages(session, sid, want):
-    """يرجع (pm, page_no). إذا الصفحة المطلوبة مش واضحة بالخريطة المحفوظة يعيد الاكتشاف."""
+    """يرجع (pm, page_key). إذا الصفحة المطلوبة مش واضحة بالخريطة المحفوظة يعيد الاكتشاف."""
     pm = get_pages_map(session, sid)
     if not pm:
         return None, None
@@ -741,10 +914,17 @@ def _resolve_pages(session, sid, want):
     if fresh is None:
         return None, None
     if fresh:
-        _meta_set(PAGES_KEY, json.dumps(fresh, ensure_ascii=False))
         pm = fresh
-    g, r = classify_pages(pm)
-    return pm, (g if want == "grades" else r)
+        g, r = classify_pages(pm)
+        key = g if want == "grades" else r
+        if not key:
+            key = _probe_from_home(session, sid, want, pm) or _probe_aliases(session, sid, want, pm)
+        try:
+            _meta_set(PAGES_KEY, json.dumps(pm, ensure_ascii=False))
+        except Exception:
+            pass
+        return pm, key
+    return pm, None
 
 
 def _conf():
@@ -808,9 +988,51 @@ def _find_link(html_text, words):
     return None
 
 
-def _parse_tables(html_text):
-    """يقرأ جدول العلامات فقط — أي جدول بلا عمود علامة/تقدير/نتيجة (مثل جدول الإشعارات) يتجاهل."""
-    soup = BeautifulSoup(html_text, "html.parser")
+_COL_KEYS = {
+    "mid": ("المنتصف", "منتصف", "ميد", "mid"),
+    "work": ("الأعمال", "الاعمال", "أعمال", "اعمال", "مشاركة", "مشاركه", "ورقة", "coursework", "work"),
+    "final": ("النهائي", "نهائي", "فاينل", "final"),
+    "total": ("المجموع", "مجموع", "total"),
+    "status": ("حالة", "الحالة", "status"),
+    "code": ("رمز", "رقم المساق", "code"),
+    "name": ("المساق", "المادة", "course", "subject"),
+    "hours": ("الساعات", "ساعات", "hours"),
+    "grade": ("علامة", "علامات", "تقدير", "نتيجة", "درجة", "grade", "mark"),
+}
+
+
+def _col_map(header):
+    """يرجع خريطة: نوع العمود -> رقمه داخل صف الجدول (عربي أو إنجليزي)."""
+    idx, used = {}, set()
+
+    def find(keys):
+        for i, h in enumerate(header):
+            if i in used:
+                continue
+            t = re.sub(r"\s+", " ", h or "").strip()
+            if not t:
+                continue
+            if any(k in t for k in keys):
+                return i
+        return None
+
+    # الأعمدة الجزئية أولاً (ميد/مشاركة/فاينل/المجموع/الحالة) حتى ما ياخدها عمود «العلامة» العام
+    for k in ("mid", "work", "final", "total", "status"):
+        i = find(_COL_KEYS[k])
+        if i is not None:
+            idx[k] = i
+            used.add(i)
+    for k in ("code", "name", "hours", "grade"):
+        i = find(_COL_KEYS[k])
+        if i is not None:
+            idx[k] = i
+            used.add(i)
+    return idx
+
+
+def _grade_table(html_text):
+    """يلاقي جدول العلامات الأفضل ويرجع (header, rows) أو (None, None)."""
+    soup = BeautifulSoup(html_text or "", "html.parser")
     best = None
     for table in soup.find_all("table"):
         rows = []
@@ -820,41 +1042,115 @@ def _parse_tables(html_text):
                 rows.append(cells)
         if len(rows) < 2:
             continue
-        head_txt = " ".join(" ".join(r) for r in rows[:2])
-        if not any(k in head_txt for k in _GRADE_HEAD):
+        cols = _col_map(rows[0])
+        if not cols:
+            cols = _col_map(rows[1]) if len(rows) > 2 else {}
+            if cols:
+                rows = rows[1:]
+        if not cols:
+            continue
+        if not any(k in cols for k in ("mid", "work", "final", "total", "status", "grade")):
             continue
         score = min(len(rows), 40)
-        if any(k in head_txt for k in ("المساق", "المادة")):
-            score += 10
+        for k, w in (("mid", 30), ("work", 30), ("final", 30), ("total", 40), ("status", 20),
+                     ("code", 20), ("name", 20), ("grade", 30)):
+            if k in cols:
+                score += w
         if best is None or score > best[0]:
-            best = (score, rows)
+            best = (score, rows[0], rows[1:])
     if not best:
-        return None
+        return None, None
+    return best[1], best[2]
 
-    rows = best[1]
-    header = rows[0]
-    g_idx = n_idx = None
-    for i, hcell in enumerate(header):
-        t = hcell.strip()
-        if g_idx is None and any(k in t for k in ("العلامة", "العلامات", "التقدير", "النتيجة", "الدرجة")):
-            g_idx = i
-        if n_idx is None and any(k in t for k in ("اسم المساق", "اسم المادة", "المساق", "المادة", "وصف")):
-            n_idx = i
+
+def _norm_code(s):
+    return re.sub(r"[^0-9A-Za-z\u0621-\u064A]", "", (s or "")).upper()
+
+
+def _parse_tables(html_text, finals=None):
+    """يقرأ جدول العلامات: كل مادة مع ميد/مشاركة/فاينل/المجموع/الحالة — أي جدول بلا أعمدة علامات يتجاهل."""
+    header, rows = _grade_table(html_text)
+    if not header:
+        return None
+    cols = _col_map(header)
     out = []
-    for r in rows[1:]:
-        if g_idx is not None and n_idx is not None and len(r) > max(g_idx, n_idx):
-            out.append(f"• {r[n_idx]} — <b>{r[g_idx]}</b>")
-        else:
-            line = " | ".join(c for c in r if c)
-            if line:
-                out.append("• " + _html.escape(line))
-    return out
+    for r in rows[:80]:
+        def cell(k):
+            i = cols.get(k)
+            return r[i].strip() if i is not None and i < len(r) and r[i] else ""
+
+        code, name = cell("code"), cell("name")
+        if not (code or name):
+            continue
+        title = f"{code} — {name}" if code and name else (name or code)
+        fin = cell("final") or cell("grade")
+        if not fin and finals:
+            fin = finals.get(_norm_code(code)) or finals.get(_norm_code(name)) or ""
+        parts = [
+            f"ميد: {cell('mid') or '—'}",
+            f"مشاركة: {cell('work') or '—'}",
+            f"فاينل: {fin or '—'}",
+        ]
+        if "total" in cols:
+            parts.append(f"المجموع: {cell('total') or '—'}")
+        if cell("status"):
+            parts.append(f"الحالة: {cell('status')}")
+        out.append(f"• <b>{_html.escape(title)}</b>\n   " + " | ".join(parts))
+    return out or None
+
+
+_RECORD_WORDS = ("السجل الأكاديمي", "السجل الاكاديمي", "سجل أكاديمي", "سجل اكاديمي",
+                 "Academic Record", "Academic Transcript", "كشف العلامات")
+
+
+def _record_finals(session, sid, pm):
+    """العلامات النهائية من صفحة السجل الأكاديمي: {رمز المادة: العلامة} — ترجع {} إذا ما زبطت."""
+    urls = []
+    for info in (pm or {}).values():
+        if isinstance(info, dict) and info.get("url") and any(w in str(info.get("title") or "") for w in _RECORD_WORDS):
+            urls.append(info["url"])
+    if not urls:
+        try:
+            home = (pm or {}).get("1") if isinstance((pm or {}).get("1"), dict) else {}
+            u = _with_session(home.get("url") or page_url(1, sid), sid)
+            r = session.get(u, timeout=TIMEOUT)
+            if r.status_code == 200:
+                for text, href in _nav_links(r.text):
+                    if any(w in text for w in _RECORD_WORDS):
+                        urls.append(urllib.parse.urljoin(BASE + "/", href))
+        except Exception:
+            pass
+    for u in urls[:3]:
+        try:
+            r = session.get(_with_session(u, sid), timeout=TIMEOUT)
+        except Exception:
+            continue
+        if r.status_code != 200 or _is_login_wall(r.text):
+            continue
+        header, rows = _grade_table(r.text)
+        if not header:
+            continue
+        cols = _col_map(header)
+        ci = cols.get("code", cols.get("name"))
+        gi = cols.get("final", cols.get("grade"))
+        if ci is None or gi is None:
+            continue
+        got = {}
+        for row in rows:
+            if max(ci, gi) >= len(row):
+                continue
+            code, g = _norm_code(row[ci]), (row[gi] or "").strip()
+            if code and g and g not in ("-", "—"):
+                got[code] = g
+        if got:
+            return got
+    return {}
 
 
 def grades_sync(acc):
     """يرجع {"ok":True,"lines":[...]} أو {"ok":False,"error":"expired|..."}"""
     if DEMO:
-        return {"ok": True, "lines": ["• مادة تجريبية — 90"]}
+        return {"ok": True, "lines": ["• <b>CS 101 — مادة تجريبية</b>\n   ميد: 26 | مشاركة: 10 | فاينل: 55 | المجموع: 91"]}
     session = make_session(acc)
     sid = acc["session_id"]
     conf = _conf()
@@ -864,10 +1160,11 @@ def grades_sync(acc):
     grades_no = conf.get("grades_page") or grades_no
     if not grades_no:
         return {"ok": False, "error": "no_grades_page"}
+    g_url = _open_url(pm, grades_no, sid)
 
     last_err = "?"
     for attempt in range(1, 9):
-        r = session.get(page_url(grades_no, sid), timeout=TIMEOUT)
+        r = session.get(g_url, timeout=TIMEOUT)
         if r.status_code != 200 or _is_login_wall(r.text):
             return {"ok": False, "error": "expired"}
         page = ApexPage(r.text, r.url, str(grades_no))
@@ -875,10 +1172,11 @@ def grades_sync(acc):
         if "علامات" not in page.title:
             href = _find_link(r.text, ("استطلاع العلامات", "العلامات", "علامات"))
             if href:
-                r = session.get(href, timeout=TIMEOUT)
+                r = session.get(_with_session(href, sid), timeout=TIMEOUT)
                 if r.status_code != 200 or _is_login_wall(r.text):
                     return {"ok": False, "error": "expired"}
                 page = ApexPage(r.text, r.url, str(grades_no))
+                g_url = r.url
         c_item = conf.get("grades_captcha_item") or page.captcha_item()
         overrides = {}
         if c_item:
@@ -900,7 +1198,7 @@ def grades_sync(acc):
         # إذا الرد مش جواه الجدول نجيب الصفحة مرة ثانية
         if not lines:
             try:
-                r2 = session.get(page_url(grades_no, sid), timeout=TIMEOUT)
+                r2 = session.get(g_url, timeout=TIMEOUT)
                 if r2.status_code == 200:
                     html_data = r2.text
                     lines = _parse_tables(html_data)
@@ -911,6 +1209,16 @@ def grades_sync(acc):
             if "لا توجد" in r3_text or "لا يوجد" in r3_text:
                 return {"ok": True, "lines": ["ما في علامات معروضة على الصفحة حالياً."]}
             return {"ok": False, "error": "no_table", "html": html_data[:200000]}
+        # إذا الصفحة ما فيها عمود فاينل، نجيب العلامة النهائية من السجل الأكاديمي (لو موجودة)
+        try:
+            if any("فاينل: —" in ln for ln in lines):
+                finals = _record_finals(session, sid, pm)
+                if finals:
+                    lines2 = _parse_tables(html_data, finals=finals)
+                    if lines2:
+                        lines = lines2
+        except Exception as exc:
+            logger.debug("record finals failed: %s", type(exc).__name__)
         return {"ok": True, "lines": lines}
     return {"ok": False, "error": last_err or "unknown"}
 
@@ -1050,10 +1358,11 @@ def register_one_sync(acc, course_no, section_no, max_tries=8):
     reg_no = conf.get("reg_page") or reg_no
     if not reg_no:
         return {"status": "notfound", "note": "ما لقيت صفحة تسجيل المواد — شغّل /diag"}
+    r_url = _open_url(pm, reg_no, sid)
 
     note = ""
     for attempt in range(1, max_tries + 1):
-        r = session.get(page_url(reg_no, sid), timeout=TIMEOUT)
+        r = session.get(r_url, timeout=TIMEOUT)
         if r.status_code != 200 or _is_login_wall(r.text):
             return {"status": "expired", "note": "الجلسة منتهية"}
         page = ApexPage(r.text, r.url, str(reg_no))
@@ -1097,7 +1406,7 @@ def register_one_sync(acc, course_no, section_no, max_tries=8):
 
         # ما في كلمة واضحة: نتأكد إذا المادة ظهرت بصفحة المواد المسجلة
         try:
-            r2 = session.get(page_url(reg_no, sid), timeout=TIMEOUT)
+            r2 = session.get(r_url, timeout=TIMEOUT)
             tok = (course_no.upper().split()[-1] if " " in course_no.strip() else course_no.upper())
             if r2.status_code == 200 and tok in r2.text.upper():
                 return {"status": "uncertain", "note": "أرسل الطلب والمادة ظاهرة بالصفحة — تأكد بنفسك", "tries": attempt}
@@ -1121,7 +1430,7 @@ def reg_open_sync(acc):
         reg_no = _conf().get("reg_page") or reg_no
         if not reg_no:
             return None
-        r = session.get(page_url(reg_no, sid), timeout=TIMEOUT)
+        r = session.get(_open_url(pm, reg_no, sid), timeout=TIMEOUT)
         if r.status_code != 200 or _is_login_wall(r.text):
             return None
         page = ApexPage(r.text, r.url, str(reg_no))
@@ -1492,13 +1801,20 @@ def diag_sync(acc):
     pm = discover_pages(session, sid)
     if pm is None:
         return {"error": "expired"}
-    _meta_set(PAGES_KEY, json.dumps(pm, ensure_ascii=False))
     grades, reg = classify_pages(pm)
+    if not grades:
+        grades = _probe_from_home(session, sid, "grades", pm) or _probe_aliases(session, sid, "grades", pm)
+    if not reg:
+        reg = _probe_from_home(session, sid, "reg", pm) or _probe_aliases(session, sid, "reg", pm)
+    try:
+        _meta_set(PAGES_KEY, json.dumps(pm, ensure_ascii=False))
+    except Exception:
+        pass
     files = {}
     for key, label in ((grades, "grades"), (reg, "reg")):
         if key:
             try:
-                r = session.get(page_url(key, sid), timeout=TIMEOUT)
+                r = session.get(_open_url(pm, key, sid), timeout=TIMEOUT)
                 p = ApexPage(r.text, r.url, str(key))
                 files[label] = {
                     "html": r.text,
@@ -1603,7 +1919,11 @@ async def cmd_diag(update, context):
         return
     pm = res["pages"]
     lines = ["🔎 <b>نتيجة التشخيص</b>", ""]
-    for n, info in sorted(pm.items(), key=lambda x: int(x[0])):
+    def _diag_key(kv):
+        k = str(kv[0])
+        return (0, int(k), "") if k.isdigit() else (1, 0, k)
+
+    for n, info in sorted(pm.items(), key=_diag_key):
         if not info.get("title") and not info.get("buttons"):
             continue
         lines.append(f"<b>{n}</b> · {_html.escape(info.get('title', '')[:50])} · "
