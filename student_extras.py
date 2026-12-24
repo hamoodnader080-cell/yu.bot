@@ -1494,9 +1494,8 @@ async def _finish_login(update, context, pend, result):
         save_account(uid, sid, pend.get("label") or (get_account(uid, sid) or {}).get("label", ""),
                      pend.get("password", ""), result)
         _PENDING.pop(uid, None)
-        kb = [[InlineKeyboardButton("📊 العلامات", callback_data=f"x_g:{sid}"),
-               InlineKeyboardButton("📝 تسجيل المواد", callback_data=f"x_reg:{sid}")],
-              [InlineKeyboardButton("👥 حساباتي", callback_data="x_accounts")]]
+        kb = [[InlineKeyboardButton("👥 حساباتي", callback_data="x_accounts")],
+              [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="btn_main_menu")]]
         await update.effective_message.reply_text(
             f"✅ تم ربط الحساب وحفظ الجلسة.\n👤 {pend.get('label') or ''} — <code>{_html.escape(sid)}</code>",
             reply_markup=InlineKeyboardMarkup(kb), parse_mode=ParseMode.HTML)
@@ -1522,7 +1521,7 @@ def _kb_accounts(uid):
         rows.append([InlineKeyboardButton(
             f"{star} {a['label'] or a['sid']} · {a['sid']}", callback_data=f"x_pick:{a['sid']}")])
     rows.append([InlineKeyboardButton("➕ إضافة حساب جامعي", callback_data="x_acc_add")])
-    rows.append([InlineKeyboardButton("🔙 القائمة", callback_data="x_home")])
+    rows.append([InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="btn_main_menu")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -1552,12 +1551,11 @@ async def show_accounts(update, context):
 
 def _kb_account(uid, sid):
     rows = [
-        [InlineKeyboardButton("📊 العلامات", callback_data=f"x_g:{sid}"),
-         InlineKeyboardButton("📝 تسجيل المواد", callback_data=f"x_reg:{sid}")],
         [InlineKeyboardButton("👁️ مراقبة المواد", callback_data=f"x_w:{sid}"),
          InlineKeyboardButton("🔄 تجديد الجلسة", callback_data=f"x_rn:{sid}")],
         [InlineKeyboardButton("🗑️ حذف الحساب", callback_data=f"x_del:{sid}")],
         [InlineKeyboardButton("👥 كل الحسابات", callback_data="x_accounts")],
+        [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="btn_main_menu")],
     ]
     return InlineKeyboardMarkup(rows)
 
