@@ -602,8 +602,11 @@ def fetch_captcha_code(session, page):
 # اكتشاف صفحات التطبيق (أرقام الصفحات + عناوينها)
 # ====================================================================
 
+PAGES_KEY = "pages_map_v2"   # نسخة جديدة من الخريطة (قديمة كانت تخزن "head" يلخبط التصنيف)
+
+
 def _load_pages_map():
-    raw = _meta_get("pages_map", "")
+    raw = _meta_get(PAGES_KEY, "")
     if not raw:
         return {}
     try:
@@ -634,6 +637,8 @@ def discover_pages(session, session_id):
         pg = ApexPage(r.text, r.url, str(n))
         return {str(n): {
             "title": pg.title,
+            "url": r.url,
+            "path": urllib.parse.unquote(urllib.parse.urlparse(r.url).path or ""),
             "head": pg.body_text[:300],
             "buttons": [t for _, t in pg.requests if t][:8],
             "items": list(pg.form_items().keys())[:30],
@@ -656,26 +661,90 @@ def get_pages_map(session, session_id, refresh=False):
         return pm
     pm = discover_pages(session, session_id)
     if pm:
-        _meta_set("pages_map", json.dumps(pm, ensure_ascii=False))
+        _meta_set(PAGES_KEY, json.dumps(pm, ensure_ascii=False))
     return pm or {}
 
 
+_PAGE_NOISE = ("إشعار", "اشعار", "تنبيه", "كلمة المرور", "كلمة السر", "notification", "notice")
+_GRADES_TITLES = ("استطلاع العلامات", "كشف العلامات", "علامات المواد", "سجل العلامات", "العلامات", "علامات")
+_GRADES_URL = ("علامات", "grades", "marks", "results")
+_GRADES_BTNS = ("استطلاع", "علامات")
+_REG_TITLES = ("تسجيل المواد", "تسجيل المساق", "تسجيل المادة", "تسجيل مساق", "التسجيل")
+_REG_URL = ("تسجيل", "register", "registration")
+_REG_BTNS = ("تسجيل", "إضافة")
+
+
+def _pg_fields(info):
+    title = str(info.get("title") or "")
+    raw_url = str(info.get("url") or "")
+    path = str(info.get("path") or "")
+    if not path and raw_url:
+        path = urllib.parse.unquote(urllib.parse.urlparse(raw_url).path or raw_url)
+    buttons = " ".join(str(b) for b in (info.get("buttons") or []))
+    return title, path, buttons
+
+
+def _match_score(info, title_keys, url_keys, btn_keys=(), noise=_PAGE_NOISE):
+    """التصنيف يعتمد على عنوان الصفحة ورابطها فقط — مو نص الصفحة (القائمة الجانبية بتحوي كل الأسماء)."""
+    title, path, buttons = _pg_fields(info)
+    tl, pl, bl = title.lower(), path.lower(), buttons.lower()
+    if any(k.lower() in tl or k.lower() in pl for k in noise):
+        return 0
+    s = 0
+    for i, k in enumerate(title_keys):
+        if k.lower() in tl:
+            s += 80 if i == 0 else 45
+            break
+    for k in url_keys:
+        if k.lower() in pl:
+            s += 40
+            break
+    if btn_keys and any(k.lower() in bl for k in btn_keys):
+        s += 5
+    return s
+
+
 def classify_pages(pm):
+    """يرجع (رقم صفحة العلامات، رقم صفحة تسجيل المواد) — None إذا مش واضحة."""
     grades = reg = None
-    weak_grades = weak_reg = None
+    g_best = r_best = 0
     for n, info in (pm or {}).items():
-        blob = " ".join([info.get("title", ""), info.get("head", ""), " ".join(info.get("buttons", []))])
-        if "دخول" in blob or "Login" in blob:
+        if not isinstance(info, dict):
             continue
-        if grades is None and any(k in blob for k in ("استطلاع العلامات", "علامات المواد", "كشف العلامات")):
-            grades = n
-        if reg is None and any(k in blob for k in ("تسجيل المواد", "تسجيل المساق", "تسجيل مساق", "تسجيل المادة")):
-            reg = n
-        if weak_grades is None and "علامات" in blob:
-            weak_grades = n
-        if weak_reg is None and "تسجيل" in blob and any(k in blob for k in ("المساق", "المساقات", "مواد", "المادة", "شعبة")):
-            weak_reg = n
-    return grades or weak_grades, reg or weak_reg
+        title, _, _ = _pg_fields(info)
+        tl = title.lower()
+        if "دخول" in tl or "login" in tl:
+            continue
+        gs = _match_score(info, _GRADES_TITLES, _GRADES_URL, _GRADES_BTNS)
+        if gs > g_best:
+            g_best, grades = gs, n
+        rs = _match_score(info, _REG_TITLES, _REG_URL, _REG_BTNS)
+        if rs > r_best:
+            r_best, reg = rs, n
+    if g_best < 30:
+        grades = None
+    if r_best < 30:
+        reg = None
+    return grades, reg
+
+
+def _resolve_pages(session, sid, want):
+    """يرجع (pm, page_no). إذا الصفحة المطلوبة مش واضحة بالخريطة المحفوظة يعيد الاكتشاف."""
+    pm = get_pages_map(session, sid)
+    if not pm:
+        return None, None
+    g, r = classify_pages(pm)
+    key = g if want == "grades" else r
+    if key:
+        return pm, key
+    fresh = discover_pages(session, sid)
+    if fresh is None:
+        return None, None
+    if fresh:
+        _meta_set(PAGES_KEY, json.dumps(fresh, ensure_ascii=False))
+        pm = fresh
+    g, r = classify_pages(pm)
+    return pm, (g if want == "grades" else r)
 
 
 def _conf():
@@ -720,7 +789,27 @@ def _flatten_resp(text):
     return text
 
 
+_GRADE_HEAD = ("العلامة", "العلامات", "التقدير", "النتيجة", "الدرجة", "علامة")
+
+
+def _find_link(html_text, words):
+    """يلاقي أول رابط بالقائمة نصّه فيه إحدى الكلمات ويرجع الرابط الكامل."""
+    try:
+        soup = BeautifulSoup(html_text or "", "html.parser")
+    except Exception:
+        return None
+    for a in soup.find_all("a", href=True):
+        t = a.get_text(" ", strip=True)
+        href = (a.get("href") or "").strip()
+        if not href or href.startswith("#") or href.lower().startswith("javascript"):
+            continue
+        if t and any(w in t for w in words):
+            return urllib.parse.urljoin(BASE + "/", href)
+    return None
+
+
 def _parse_tables(html_text):
+    """يقرأ جدول العلامات فقط — أي جدول بلا عمود علامة/تقدير/نتيجة (مثل جدول الإشعارات) يتجاهل."""
     soup = BeautifulSoup(html_text, "html.parser")
     best = None
     for table in soup.find_all("table"):
@@ -731,9 +820,11 @@ def _parse_tables(html_text):
                 rows.append(cells)
         if len(rows) < 2:
             continue
-        flat = " ".join(" ".join(r) for r in rows[:3])
+        head_txt = " ".join(" ".join(r) for r in rows[:2])
+        if not any(k in head_txt for k in _GRADE_HEAD):
+            continue
         score = min(len(rows), 40)
-        if any(k in flat for k in ("العلامة", "العلامات", "التقدير", "المساق", "المادة", "النتيجة")):
+        if any(k in head_txt for k in ("المساق", "المادة")):
             score += 10
         if best is None or score > best[0]:
             best = (score, rows)
@@ -767,10 +858,9 @@ def grades_sync(acc):
     session = make_session(acc)
     sid = acc["session_id"]
     conf = _conf()
-    pm = get_pages_map(session, sid)
+    pm, grades_no = _resolve_pages(session, sid, "grades")
     if pm is None:
         return {"ok": False, "error": "expired"}
-    grades_no, _ = classify_pages(pm)
     grades_no = conf.get("grades_page") or grades_no
     if not grades_no:
         return {"ok": False, "error": "no_grades_page"}
@@ -781,6 +871,14 @@ def grades_sync(acc):
         if r.status_code != 200 or _is_login_wall(r.text):
             return {"ok": False, "error": "expired"}
         page = ApexPage(r.text, r.url, str(grades_no))
+        # تأكد إنها فعلاً صفحة العلامات وإذا لأ نمشي على رابط «استطلاع العلامات» بالقائمة
+        if "علامات" not in page.title:
+            href = _find_link(r.text, ("استطلاع العلامات", "العلامات", "علامات"))
+            if href:
+                r = session.get(href, timeout=TIMEOUT)
+                if r.status_code != 200 or _is_login_wall(r.text):
+                    return {"ok": False, "error": "expired"}
+                page = ApexPage(r.text, r.url, str(grades_no))
         c_item = conf.get("grades_captcha_item") or page.captcha_item()
         overrides = {}
         if c_item:
@@ -946,10 +1044,9 @@ def register_one_sync(acc, course_no, section_no, max_tries=8):
     session = make_session(acc)
     sid = acc["session_id"]
     conf = _conf()
-    pm = get_pages_map(session, sid)
+    pm, reg_no = _resolve_pages(session, sid, "reg")
     if pm is None:
         return {"status": "expired", "note": "الجلسة منتهية"}
-    _, reg_no = classify_pages(pm)
     reg_no = conf.get("reg_page") or reg_no
     if not reg_no:
         return {"status": "notfound", "note": "ما لقيت صفحة تسجيل المواد — شغّل /diag"}
@@ -1018,10 +1115,9 @@ def reg_open_sync(acc):
     try:
         session = make_session(acc)
         sid = acc["session_id"]
-        pm = get_pages_map(session, sid)
+        pm, reg_no = _resolve_pages(session, sid, "reg")
         if pm is None:
             return None
-        _, reg_no = classify_pages(pm)
         reg_no = _conf().get("reg_page") or reg_no
         if not reg_no:
             return None
@@ -1396,7 +1492,7 @@ def diag_sync(acc):
     pm = discover_pages(session, sid)
     if pm is None:
         return {"error": "expired"}
-    _meta_set("pages_map", json.dumps(pm, ensure_ascii=False))
+    _meta_set(PAGES_KEY, json.dumps(pm, ensure_ascii=False))
     grades, reg = classify_pages(pm)
     files = {}
     for key, label in ((grades, "grades"), (reg, "reg")):
