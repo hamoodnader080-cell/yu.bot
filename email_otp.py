@@ -1,6 +1,8 @@
 import imaplib
 import email
 from email.header import decode_header
+from email.utils import parsedate_to_datetime, parseaddr
+from datetime import timezone
 import re
 import time
 import logging
@@ -79,7 +81,8 @@ def fetch_latest_yu_otp(
     imap_host: str = "",
     imap_port: int = 993,
     max_wait_seconds: int = 45,
-    poll_interval: int = 3
+    poll_interval: int = 3,
+    not_before: Optional[float] = None
 ) -> Tuple[Optional[str], Optional[str]]:
     """
     الاتصال بالبريد الإلكتروني عبر IMAP وانتظار وصول رسالة YU-OTP لاستخراج كود التحقق.
@@ -91,38 +94,43 @@ def fetch_latest_yu_otp(
     host = get_imap_host_for_email(email_user, imap_host)
     logger.info(f"📧 جاري مراقبة البريد ({email_user}) عبر السيرفر ({host}:{imap_port}) لاستخراج رمز التحقق...")
 
-    start_time = time.time()
+    start_time = time.monotonic()
+    not_before = time.time() if not_before is None else not_before
     
-    while time.time() - start_time < max_wait_seconds:
+    while time.monotonic() - start_time < max_wait_seconds:
         mail = None
         try:
-            mail = imaplib.IMAP4_SSL(host, imap_port)
+            mail = imaplib.IMAP4_SSL(host, imap_port, timeout=min(15, max_wait_seconds))
             mail.login(email_user, email_password)
             mail.select("INBOX")
 
-            # البحث عن الرسائل
-            # 1. محاولة البحث عن الرسائل غير المقروءة أولاً
-            status, messages = mail.search(None, '(UNSEEN)')
-            mail_ids = messages[0].split() if (status == "OK" and messages and messages[0]) else []
-
-            # 2. إذا لم تكن هناك غير مقروءة، نأخذ آخر 5 رسائل في الصندوق
-            if not mail_ids:
-                status, all_messages = mail.search(None, "ALL")
-                if status == "OK" and all_messages and all_messages[0]:
-                    all_ids = all_messages[0].split()
-                    mail_ids = all_ids[-5:]  # آخر 5 رسائل
+            # Search a bounded recent window, including mail already read elsewhere.
+            status, messages = mail.search(None, "ALL")
+            mail_ids = messages[0].split()[-20:] if status == "OK" and messages and messages[0] else []
 
             if mail_ids:
                 # فحص من الأحدث إلى الأقدم
                 for msg_id in reversed(mail_ids):
-                    _, msg_data = mail.fetch(msg_id, "(RFC822)")
+                    _, msg_data = mail.fetch(msg_id, "(BODY.PEEK[])")
                     if not msg_data or not msg_data[0]:
                         continue
 
                     for response_part in msg_data:
                         if isinstance(response_part, tuple):
                             msg = email.message_from_bytes(response_part[1])
+                            try:
+                                sent = parsedate_to_datetime(msg.get("Date", ""))
+                                if sent.tzinfo is None:
+                                    sent = sent.replace(tzinfo=timezone.utc)
+                                if sent.timestamp() < int(not_before):
+                                    continue
+                            except (ValueError, TypeError):
+                                continue
                             sender = decode_str(msg.get("From", ""))
+                            sender_addr = parseaddr(msg.get("From", ""))[1].lower()
+                            domain = sender_addr.rsplit("@", 1)[-1]
+                            if domain != "yu.edu.jo" and not domain.endswith(".yu.edu.jo"):
+                                continue
                             subject = decode_str(msg.get("Subject", ""))
 
                             # استخراج نص الرسالة
@@ -151,7 +159,7 @@ def fetch_latest_yu_otp(
                             if is_yu_msg:
                                 otp = extract_otp_from_text(body) or extract_otp_from_text(subject)
                                 if otp:
-                                    logger.info(f"✅ تم العثور على رمز التحقق من رسالة ({sender} - {subject}): {otp}")
+                                    logger.info("تم استلام رسالة تحقق حديثة من الجامعة.")
                                     try:
                                         mail.store(msg_id, '+FLAGS', '\\Seen')
                                         mail.logout()
@@ -159,25 +167,20 @@ def fetch_latest_yu_otp(
                                         pass
                                     return otp, None
 
-            try:
-                mail.logout()
-            except Exception:
-                pass
-
         except imaplib.IMAP4.error as e:
             err_msg = str(e)
-            logger.warning(f"خطأ تسجيل الدخول لبريدك ({email_user}): {err_msg}")
+            logger.warning("فشل الدخول إلى بريد التحقق.")
             if "AUTHENTICATIONFAILED" in err_msg.upper() or "LOGIN" in err_msg.upper():
                 return None, f"فشل تسجيل الدخول للبريد ({email_user}). إذا كان لديك تحقق بخطوتين في الإيميل، يرجى استخدام App Password."
         except Exception as e:
-            logger.warning(f"ملاحظة أثناء فحص البريد: {e}")
+            logger.warning("تعذر فحص بريد التحقق (%s)", type(e).__name__)
         finally:
             if mail:
                 try:
-                    mail.close()
+                    mail.logout()
                 except Exception:
                     pass
 
-        time.sleep(poll_interval)
+        time.sleep(min(poll_interval, max(0, max_wait_seconds - (time.monotonic() - start_time))))
 
     return None, f"انتهت مهلة الانتظار ({max_wait_seconds} ثانية) دون وصول رسالة رمز التحقق إلى بريدك."

@@ -4,10 +4,13 @@ import string
 import re
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Optional, Any, Tuple
 from contextlib import contextmanager
+import config
 from config import DATABASE_PATH, DATABASE_URL, MAX_COURSES_PER_USER
+from security import seal, unseal, credential_cipher
+from data_backup import backup_sqlite, backup_postgres
 
 logger = logging.getLogger(__name__)
 
@@ -19,28 +22,17 @@ try:
     from psycopg2 import IntegrityError as PgIntegrityError
     PSYCOPG2_AVAILABLE = True
 except ImportError:
-    PgIntegrityError = Exception
+    class PgIntegrityError(Exception):
+        pass
 
 _USE_POSTGRES: Optional[bool] = None
 
 
 def is_postgres() -> bool:
-    """التحقق مما إذا كان البوت يستخدم قاعدة بيانات PostgreSQL السحابية مع تجربة الاتصال التلقائية"""
-    global _USE_POSTGRES
-    if _USE_POSTGRES is not None:
-        return _USE_POSTGRES
-    if not (DATABASE_URL and PSYCOPG2_AVAILABLE):
-        _USE_POSTGRES = False
-        return False
-    try:
-        conn = psycopg2.connect(DATABASE_URL, connect_timeout=3)
-        conn.close()
-        _USE_POSTGRES = True
-        return True
-    except Exception as e:
-        logger.warning(f"⚠️ تعذر الاتصال بـ PostgreSQL السحابية ({e}) - التحويل التلقائي لقاعدة SQLite المحلية.")
-        _USE_POSTGRES = False
-        return False
+    """Never silently switch storage backends when the configured database is unavailable."""
+    if DATABASE_URL and not PSYCOPG2_AVAILABLE:
+        raise RuntimeError("DATABASE_URL is configured but psycopg2 is not installed.")
+    return bool(DATABASE_URL)
 
 
 @contextmanager
@@ -59,7 +51,7 @@ def get_db_cursor():
             cursor.close()
             conn.close()
     else:
-        conn = sqlite3.connect(DATABASE_PATH)
+        conn = sqlite3.connect(DATABASE_PATH, timeout=30)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         try:
@@ -93,91 +85,97 @@ def _get_scalar(row: Any) -> Any:
 
 
 def _sync_seed_data(cursor, is_pg: bool) -> None:
-    """مزامنة بيانات المشتركين والمفاتيح والإعدادات تلقائياً عند التشغيل على السحابة"""
+    """Explicit recovery only: insert missing records, never replace live data."""
     seed_file = config.BASE_DIR / "seed_data.json"
     if not seed_file.exists():
         return
+    with seed_file.open(encoding="utf-8") as stream:
+        data = json.load(stream)
+    columns = {
+        "activation_keys": ("key_code", "duration_days", "max_courses", "is_used", "used_by_user_id", "used_by_username", "used_by_first_name", "used_at", "expires_at"),
+        "activated_users": ("user_id", "username", "first_name", "key_code", "is_active", "max_courses", "activated_at", "expires_at"),
+        "tracked_courses": ("user_id", "chat_id", "course_no", "course_name", "section_no", "capacity", "registered", "available_seats", "last_status", "is_active", "notified"),
+        "bot_settings": ("setting_key", "setting_val"),
+    }
+    for table, names in columns.items():
+        for record in data.get(table, []):
+            fields = [name for name in names if name in record]
+            if not fields:
+                continue
+            sql = "INSERT INTO " + table + " (" + ", ".join(fields) + ") VALUES (" + ", ".join("?" for _ in fields) + ") ON CONFLICT DO NOTHING"
+            cursor.execute(_format_sql(sql, is_pg), tuple(record[name] for name in fields))
+
+
+SIS_SECRET_FIELDS = ("student_password", "session_id", "cookies_json", "report_req_id", "protected_val", "salt_val")
+_UNSET = object()
+
+
+def _decode_account(row) -> Dict[str, Any]:
+    account = dict(row)
+    for field in SIS_SECRET_FIELDS:
+        account[field] = unseal(account.get(field) or "")
     try:
-        with open(seed_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        account["cookies"] = json.loads(account.get("cookies_json") or "{}")
+    except (ValueError, TypeError):
+        account["cookies"] = {}
+    account["major_name"] = account.get("major_name") or "تخصص عام"
+    return account
 
-        if is_pg:
-            # مسح المفاتيح غير المستخدمة القديمة وتثبيت المفاتيح الحقيقية
-            cursor.execute("DELETE FROM activation_keys WHERE is_used = 0;")
 
-            # 1. مفاتيح التفعيل
-            for k in data.get("activation_keys", []):
-                sql_k = """
-                    INSERT INTO activation_keys (key_code, duration_days, max_courses, is_used, used_by_user_id, used_by_username, used_by_first_name, used_at, expires_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT(key_code) DO UPDATE SET
-                        is_used = EXCLUDED.is_used,
-                        used_by_user_id = EXCLUDED.used_by_user_id,
-                        used_by_username = EXCLUDED.used_by_username,
-                        used_by_first_name = EXCLUDED.used_by_first_name,
-                        used_at = EXCLUDED.used_at,
-                        expires_at = EXCLUDED.expires_at
-                """
-                cursor.execute(sql_k, (
-                    k.get("key_code"), k.get("duration_days", 0), k.get("max_courses", 10),
-                    k.get("is_used", 0), k.get("used_by_user_id"), k.get("used_by_username", ""),
-                    k.get("used_by_first_name", ""), k.get("used_at"), k.get("expires_at")
-                ))
+def _migrate_credentials(cursor, is_pg: bool) -> None:
+    cursor.execute("SELECT * FROM user_sis_accounts")
+    rows = [dict(row) for row in cursor.fetchall()]
+    # Validate every existing token first. A missing/wrong key must never erase data.
+    for row in rows:
+        for field in SIS_SECRET_FIELDS:
+            unseal(row.get(field) or "")
+    assignments = ", ".join(field + " = ?" for field in SIS_SECRET_FIELDS)
+    sql = _format_sql("UPDATE user_sis_accounts SET " + assignments + " WHERE id = ?", is_pg)
+    for row in rows:
+        values = [seal(row.get(field) or "") for field in SIS_SECRET_FIELDS]
+        cursor.execute(sql, (*values, row["id"]))
 
-            # 2. المستخدمين المفعّلين
-            for u in data.get("activated_users", []):
-                sql_u = """
-                    INSERT INTO activated_users (user_id, username, first_name, key_code, is_active, max_courses, activated_at, expires_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT(user_id) DO UPDATE SET
-                        username = EXCLUDED.username,
-                        first_name = EXCLUDED.first_name,
-                        key_code = EXCLUDED.key_code,
-                        is_active = EXCLUDED.is_active,
-                        max_courses = EXCLUDED.max_courses,
-                        expires_at = EXCLUDED.expires_at
-                """
-                cursor.execute(sql_u, (
-                    u.get("user_id"), u.get("username", ""), u.get("first_name", ""),
-                    u.get("key_code", ""), u.get("is_active", 1), u.get("max_courses", 10),
-                    u.get("activated_at"), u.get("expires_at")
-                ))
 
-            # 3. الشعب المراقبة
-            for c in data.get("tracked_courses", []):
-                sql_c = """
-                    INSERT INTO tracked_courses (user_id, chat_id, course_no, course_name, section_no, capacity, registered, available_seats, last_status, is_active, notified)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT(user_id, course_no, section_no) DO UPDATE SET
-                        capacity = EXCLUDED.capacity,
-                        registered = EXCLUDED.registered,
-                        available_seats = EXCLUDED.available_seats,
-                        last_status = EXCLUDED.last_status,
-                        is_active = EXCLUDED.is_active
-                """
-                cursor.execute(sql_c, (
-                    c.get("user_id"), c.get("chat_id"), c.get("course_no"),
-                    c.get("course_name", ""), c.get("section_no"), c.get("capacity", 0),
-                    c.get("registered", 0), c.get("available_seats", 0),
-                    c.get("last_status", "UNKNOWN"), c.get("is_active", 1), c.get("notified", 0)
-                ))
+def _is_expired(value) -> bool:
+    if not value:
+        return False
+    try:
+        deadline = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+        now = datetime.now(deadline.tzinfo) if deadline.tzinfo else datetime.now()
+        return deadline <= now
+    except (TypeError, ValueError):
+        return True
 
-            # 4. إعدادات البوت والمشرفين
-            for s in data.get("bot_settings", []):
-                sql_s = """
-                    INSERT INTO bot_settings (setting_key, setting_val, updated_at)
-                    VALUES (%s, %s, CURRENT_TIMESTAMP)
-                    ON CONFLICT(setting_key) DO UPDATE SET setting_val = EXCLUDED.setting_val
-                """
-                cursor.execute(sql_s, (s.get("setting_key"), s.get("setting_val")))
-    except Exception as e:
-        logger.warning(f"⚠️ Error syncing seed data: {e}")
+
+def _upgrade_postgres_accounts(cursor) -> None:
+    """Upgrade the old user_id-primary-key schema without deleting account rows."""
+    cursor.execute("SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'user_sis_accounts'")
+    names = {row["column_name"] for row in cursor.fetchall()}
+    if "id" not in names:
+        cursor.execute("ALTER TABLE user_sis_accounts ADD COLUMN id BIGSERIAL")
+    cursor.execute("SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid = 'user_sis_accounts'::regclass AND contype = 'p'")
+    primary = cursor.fetchone()
+    if primary and primary["definition"] != "PRIMARY KEY (id)":
+        if primary["definition"] != "PRIMARY KEY (user_id)":
+            raise RuntimeError("Unexpected SIS primary key; migration stopped without removing data.")
+        quoted = '"' + primary["conname"].replace('"', '""') + '"'
+        cursor.execute("ALTER TABLE user_sis_accounts DROP CONSTRAINT " + quoted)
+        primary = None
+    if not primary:
+        cursor.execute("ALTER TABLE user_sis_accounts ADD PRIMARY KEY (id)")
+    cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS user_sis_accounts_user_student_unique ON user_sis_accounts (user_id, student_id)")
 
 
 def init_db() -> None:
     """إنشاء جداول قاعدة البيانات إذا لم تكن موجودة (يدعم SQLite و PostgreSQL)"""
+    credential_cipher()
+    if not is_postgres():
+        backup_sqlite()
     with get_db_cursor() as (cursor, is_pg):
         if is_pg:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cursor.execute("SELECT pg_advisory_xact_lock(76120424)")
+            backup_postgres(cursor)
             # جداول PostgreSQL السحابية
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS tracked_courses (
@@ -268,12 +266,9 @@ def init_db() -> None:
                     UNIQUE(user_id, student_id)
                 );
             """)
-            try:
-                cursor.execute("ALTER TABLE user_sis_accounts ADD COLUMN IF NOT EXISTS major_name TEXT DEFAULT 'تخصص عام';")
-                cursor.execute("ALTER TABLE user_sis_accounts ADD COLUMN IF NOT EXISTS is_selected INTEGER DEFAULT 1;")
-            except Exception:
-                pass
-            _sync_seed_data(cursor, is_pg=True)
+            cursor.execute("ALTER TABLE user_sis_accounts ADD COLUMN IF NOT EXISTS major_name TEXT DEFAULT 'تخصص عام';")
+            cursor.execute("ALTER TABLE user_sis_accounts ADD COLUMN IF NOT EXISTS is_selected INTEGER DEFAULT 1;")
+            _upgrade_postgres_accounts(cursor)
             logger.info("✅ PostgreSQL Database Initialized and Synced Successfully!")
         else:
             # جداول SQLite المحلية
@@ -382,7 +377,7 @@ def init_db() -> None:
             elif "id" not in col_names:
                 # ترحيل الجدول القديم إلى الهيكل الجديد متعدد الحسابات
                 cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS user_sis_accounts_v2 (
+                    CREATE TABLE user_sis_accounts_v2 (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         user_id INTEGER NOT NULL,
                         student_id TEXT NOT NULL,
@@ -401,7 +396,7 @@ def init_db() -> None:
                     );
                 """)
                 cursor.execute("""
-                    INSERT OR IGNORE INTO user_sis_accounts_v2 (
+                    INSERT INTO user_sis_accounts_v2 (
                         user_id, student_id, student_password, major_name, session_id,
                         cookies_json, report_req_id, protected_val, salt_val, is_active, is_selected,
                         created_at, updated_at
@@ -427,6 +422,16 @@ def init_db() -> None:
 
             logger.info("✅ SQLite Database Initialized Successfully!")
 
+        # Additive migrations preserve subscription/course identifiers and state.
+        for name, sql_type in (("last_error", "TEXT"), ("last_checked_at", "TIMESTAMP"), ("last_success_at", "TIMESTAMP")):
+            if is_pg:
+                cursor.execute(f"ALTER TABLE tracked_courses ADD COLUMN IF NOT EXISTS {name} {sql_type}")
+            else:
+                cursor.execute("PRAGMA table_info(tracked_courses)")
+                if name not in [row[1] for row in cursor.fetchall()]:
+                    cursor.execute(f"ALTER TABLE tracked_courses ADD COLUMN {name} {sql_type}")
+        _migrate_credentials(cursor, is_pg)
+
 
 # ==========================================
 # إدارة جلسات وحسابات الطلاب للـ SIS (Multi-Accounts)
@@ -444,7 +449,12 @@ def save_user_sis_session(
     major_name: str = ""
 ) -> bool:
     """حفظ أو تحديث جلسة الطالب في نظام SIS وجعل هذا الحساب هو الحساب النشط والمحدد تلقائياً"""
-    cookies_str = json.dumps(cookies_dict or {})
+    student_password = seal(student_password)
+    session_id = seal(session_id)
+    report_req_id = seal(report_req_id)
+    protected_val = seal(protected_val)
+    salt_val = seal(salt_val)
+    cookies_str = seal(json.dumps(cookies_dict or {}))
     clean_major = major_name.strip() if major_name else ""
     with get_db_cursor() as (cursor, is_pg):
         # 1. إزالة التحديد عن باقي الحسابات التابعة لنفس المستخدم
@@ -511,17 +521,7 @@ def get_user_sis_accounts(user_id: int) -> List[Dict[str, Any]]:
         sql = _format_sql("SELECT * FROM user_sis_accounts WHERE user_id = ? ORDER BY is_selected DESC, updated_at DESC;", is_pg)
         cursor.execute(sql, (user_id,))
         rows = cursor.fetchall()
-        accounts = []
-        for r in rows:
-            acc = dict(r)
-            try:
-                acc["cookies"] = json.loads(acc.get("cookies_json") or "{}")
-            except Exception:
-                acc["cookies"] = {}
-            if not acc.get("major_name"):
-                acc["major_name"] = "تخصص عام"
-            accounts.append(acc)
-        return accounts
+        return [_decode_account(row) for row in rows]
 
 
 def get_user_sis_session(user_id: int) -> Optional[Dict[str, Any]]:
@@ -538,12 +538,7 @@ def get_user_sis_session(user_id: int) -> Optional[Dict[str, Any]]:
             row = cursor.fetchone()
         if not row:
             return None
-        res = dict(row)
-        try:
-            res["cookies"] = json.loads(res.get("cookies_json") or "{}")
-        except Exception:
-            res["cookies"] = {}
-        return res
+        return _decode_account(row)
 
 
 def get_user_sis_account(user_id: int, student_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -558,14 +553,7 @@ def get_user_sis_account(user_id: int, student_id: Optional[str] = None) -> Opti
         row = cursor.fetchone()
         if not row:
             return None
-        res = dict(row)
-        try:
-            res["cookies"] = json.loads(res.get("cookies_json") or "{}")
-        except Exception:
-            res["cookies"] = {}
-        if not res.get("major_name"):
-            res["major_name"] = "تخصص عام"
-        return res
+        return _decode_account(row)
 
 
 def get_sis_account_by_id(account_id: int, user_id: int) -> Optional[Dict[str, Any]]:
@@ -576,12 +564,7 @@ def get_sis_account_by_id(account_id: int, user_id: int) -> Optional[Dict[str, A
         row = cursor.fetchone()
         if not row:
             return None
-        res = dict(row)
-        try:
-            res["cookies"] = json.loads(res.get("cookies_json") or "{}")
-        except Exception:
-            res["cookies"] = {}
-        return res
+        return _decode_account(row)
 
 
 def select_user_sis_account(user_id: int, account_id: int) -> bool:
@@ -633,7 +616,8 @@ def add_tracked_course(
     chat_id: int,
     course_no: str,
     course_name: str,
-    section_no: str
+    section_no: str,
+    max_courses: Optional[int] = None
 ) -> Dict[str, Any]:
     """إضافة مادة وشعبة جديدة للمراقبة أو إعادة تفعيلها"""
     course_no = course_no.strip().upper()
@@ -650,12 +634,29 @@ def add_tracked_course(
         DO UPDATE SET 
             is_active = 1,
             notified = 0,
-            course_name = excluded.course_name,
+            chat_id = excluded.chat_id,
+            course_name = CASE WHEN excluded.course_name = excluded.course_no THEN tracked_courses.course_name ELSE excluded.course_name END,
             updated_at = CURRENT_TIMESTAMP
     """
     sql_select = "SELECT * FROM tracked_courses WHERE user_id = ? AND course_no = ? AND section_no = ?"
 
     with get_db_cursor() as (cursor, is_pg):
+        if is_pg:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (user_id,))
+        else:
+            cursor.execute("BEGIN IMMEDIATE")
+        cursor.execute(_format_sql("SELECT course_no, section_no, is_active FROM tracked_courses WHERE user_id = ? AND REPLACE(UPPER(course_no), ' ', '') = ? AND LTRIM(section_no, '0') = ? ORDER BY id LIMIT 1", is_pg), (user_id, course_no.replace(" ", ""), section_no.lstrip("0")))
+        existing = cursor.fetchone()
+        if existing:
+            course_no = dict(existing)["course_no"]
+            section_no = dict(existing)["section_no"]
+        if existing and dict(existing)["is_active"]:
+            cursor.execute(_format_sql(sql_select, is_pg), (user_id, course_no, section_no))
+            return dict(cursor.fetchone())
+        if max_courses is not None:
+            cursor.execute(_format_sql("SELECT COUNT(*) FROM tracked_courses WHERE user_id = ? AND is_active = 1", is_pg), (user_id,))
+            if int(_get_scalar(cursor.fetchone())) >= max_courses:
+                raise ValueError("COURSE_LIMIT_REACHED")
         cursor.execute(_format_sql(sql_insert, is_pg), (user_id, chat_id, course_no, course_name, section_no))
         cursor.execute(_format_sql(sql_select, is_pg), (user_id, course_no, section_no))
         row = cursor.fetchone()
@@ -691,16 +692,22 @@ def update_course_status(
     last_status: str,
     notified: Optional[int] = None,
     course_name: Optional[str] = None,
-    last_alert_msg_id: Optional[int] = None
+    last_alert_msg_id: Any = _UNSET
 ) -> None:
     """تحديث نتائج الفحص الأخيرة لمادة معينة واسمها الحقيقي ومعرف رسالة التنبيه الحية"""
+    if last_status not in ("OPEN", "CLOSED", "DEMO_OPEN", "DEMO_CLOSED"):
+        record_course_error(course_id, last_status)
+        return
     with get_db_cursor() as (cursor, is_pg):
         set_clauses = [
             "capacity = ?",
             "registered = ?",
             "available_seats = ?",
             "last_status = ?",
-            "updated_at = CURRENT_TIMESTAMP"
+            "updated_at = CURRENT_TIMESTAMP",
+            "last_checked_at = CURRENT_TIMESTAMP",
+            "last_success_at = CURRENT_TIMESTAMP",
+            "last_error = NULL"
         ]
         params = [capacity, registered, available_seats, last_status]
 
@@ -712,13 +719,18 @@ def update_course_status(
             set_clauses.append("course_name = ?")
             params.append(course_name)
 
-        if last_alert_msg_id is not None:
+        if last_alert_msg_id is not _UNSET:
             set_clauses.append("last_alert_msg_id = ?")
             params.append(last_alert_msg_id)
 
         params.append(course_id)
         sql = f"UPDATE tracked_courses SET {', '.join(set_clauses)} WHERE id = ?"
         cursor.execute(_format_sql(sql, is_pg), tuple(params))
+
+
+def record_course_error(course_id: int, status: str) -> None:
+    with get_db_cursor() as (cursor, is_pg):
+        cursor.execute(_format_sql("UPDATE tracked_courses SET last_error = ?, last_checked_at = CURRENT_TIMESTAMP WHERE id = ?", is_pg), (status, course_id))
 
 
 def stop_tracking_course(course_id: int, user_id: int) -> bool:
@@ -792,8 +804,10 @@ def create_activation_key(
     prefix: str = "YU"
 ) -> str:
     """توليد مفتاح تفعيل جديد وتخزينه بقاعدة البيانات"""
+    if duration_days < 0 or max_courses < 1:
+        raise ValueError("Subscription duration must be nonnegative and max_courses must be positive.")
     sql = "INSERT INTO activation_keys (key_code, duration_days, max_courses, is_used) VALUES (?, ?, ?, 0)"
-    while True:
+    for _ in range(5):
         key_code = _generate_random_key_code(prefix)
         try:
             with get_db_cursor() as (cursor, is_pg):
@@ -801,6 +815,7 @@ def create_activation_key(
                 return key_code
         except (sqlite3.IntegrityError, PgIntegrityError):
             continue
+    raise RuntimeError("Unable to allocate a unique activation key.")
 
 
 def create_bulk_activation_keys(
@@ -838,7 +853,9 @@ def activate_user_with_key(
 
     with get_db_cursor() as (cursor, is_pg):
         # البحث عن المفتاح
-        sql_find = "SELECT * FROM activation_keys WHERE UPPER(key_code) = ?"
+        if not is_pg:
+            cursor.execute("BEGIN IMMEDIATE")
+        sql_find = "SELECT * FROM activation_keys WHERE UPPER(key_code) = ?" + (" FOR UPDATE" if is_pg else "")
         cursor.execute(_format_sql(sql_find, is_pg), (key_code,))
         key_row = cursor.fetchone()
 
@@ -847,27 +864,21 @@ def activate_user_with_key(
 
         key_data = dict(key_row)
 
-        # إذا كان المفتاح مستخدماً مسبقاً
         if key_data.get("is_used") == 1:
-            used_uid = key_data.get("used_by_user_id")
-            if used_uid and int(used_uid) == int(user_id):
-                # إعادة تثبيت وتأكيد التفعيل الدائم للحساب نفسه
-                sql_reup = """
-                    INSERT INTO activated_users (
-                        user_id, username, first_name, key_code, is_active, 
-                        max_courses, activated_at, expires_at
-                    )
-                    VALUES (?, ?, ?, ?, 1, ?, CURRENT_TIMESTAMP, NULL)
-                    ON CONFLICT(user_id) DO UPDATE SET 
-                        is_active = 1,
-                        key_code = excluded.key_code,
-                        max_courses = excluded.max_courses
-                """
-                max_c = key_data.get("max_courses") or 999
-                cursor.execute(_format_sql(sql_reup, is_pg), (user_id, username_clean, first_name_clean, key_code, max_c))
-                return True, "✅ حسابك مفعّل مسبقاً بهذا المفتاح واشتراكك نشط ودائم! ♾️", key_data
-            else:
-                return False, "❌ هذا المفتاح تم استخدامه وتفعيله مسبقاً لحساب آخر وغير صالح!", None
+            if key_data.get("used_by_user_id") != user_id:
+                return False, "❌ هذا المفتاح مستخدم لحساب آخر.", None
+            cursor.execute(_format_sql("SELECT * FROM activated_users WHERE user_id = ?", is_pg), (user_id,))
+            row = cursor.fetchone()
+            if row and not dict(row).get("is_active"):
+                return False, "❌ تم إلغاء الاشتراك. تواصل مع الإدارة.", None
+            if _is_expired((dict(row) if row else key_data).get("expires_at")):
+                return False, "⌛ انتهت صلاحية الاشتراك. استخدم مفتاحاً جديداً.", None
+            if row:
+                return True, "✅ حسابك مفعّل مسبقاً.", dict(row)
+            # Recover a missing profile only; never reactivate a revoked profile.
+            max_c = key_data.get("max_courses") or MAX_COURSES_PER_USER
+            cursor.execute(_format_sql("INSERT INTO activated_users (user_id, username, first_name, key_code, is_active, max_courses, expires_at) VALUES (?, ?, ?, ?, 1, ?, ?)", is_pg), (user_id, username_clean, first_name_clean, key_code, max_c, key_data.get("expires_at")))
+            return True, "✅ تم استرجاع الاشتراك بنفس صلاحيته الأصلية.", key_data
 
         # حساب مدة المفتاح (دائم مفتوح افتراضياً)
         expires_at_val = None
@@ -914,45 +925,24 @@ def activate_user_with_key(
 
 
 def is_user_activated(user_id: int) -> Tuple[bool, str, int]:
-    """
-    التحقق من حالة تفعيل المستخدم:
-    يرجع: (is_active, status_description, max_courses)
-    الاشتراكات دائمة لجميع الطلاب طوال الفصل الدراسي ولا تنتهي تلقائياً.
-    """
+    """Read-only access check: honour revocation and the stored expiration."""
     with get_db_cursor() as (cursor, is_pg):
-        sql = "SELECT * FROM activated_users WHERE user_id = ?"
-        cursor.execute(_format_sql(sql, is_pg), (user_id,))
-        user_row = cursor.fetchone()
-
-        if user_row:
-            user_data = dict(user_row)
-            if user_data.get("is_active") == 1:
-                max_c = user_data.get("max_courses") or 999
-                return True, "ACTIVE", max_c
-
-        # فحص ذاتي إضافي في جدول المفاتيح (إذا كان الحساب قد استخدم كود تفعيل مسبقاً)
-        sql_key = "SELECT * FROM activation_keys WHERE used_by_user_id = ? ORDER BY id DESC LIMIT 1"
-        cursor.execute(_format_sql(sql_key, is_pg), (user_id,))
-        key_row = cursor.fetchone()
-        if key_row:
-            k_data = dict(key_row)
-            max_c = k_data.get("max_courses") or 999
-            # استعادة وتثبيت التفعيل تلقائياً لمنع أي فقدان للتفعيل
-            sql_fix = """
-                INSERT INTO activated_users (user_id, username, first_name, key_code, is_active, max_courses, activated_at, expires_at)
-                VALUES (?, ?, ?, ?, 1, ?, CURRENT_TIMESTAMP, NULL)
-                ON CONFLICT(user_id) DO UPDATE SET is_active = 1, max_courses = excluded.max_courses
-            """
-            cursor.execute(_format_sql(sql_fix, is_pg), (
-                user_id,
-                k_data.get("used_by_username", ""),
-                k_data.get("used_by_first_name", ""),
-                k_data.get("key_code", ""),
-                max_c
-            ))
-            return True, "ACTIVE", max_c
-
-        return False, "NOT_ACTIVATED", 0
+        cursor.execute(_format_sql("SELECT * FROM activated_users WHERE user_id = ?", is_pg), (user_id,))
+        row = cursor.fetchone()
+        if row:
+            account = dict(row)
+            if not account.get("is_active"):
+                return False, "REVOKED", 0
+        else:
+            # Legacy installations can have an intact used key but no profile.
+            cursor.execute(_format_sql("SELECT * FROM activation_keys WHERE used_by_user_id = ? AND is_used = 1 ORDER BY id DESC LIMIT 1", is_pg), (user_id,))
+            row = cursor.fetchone()
+            if not row:
+                return False, "NOT_ACTIVATED", 0
+            account = dict(row)
+        if _is_expired(account.get("expires_at")):
+            return False, "EXPIRED", 0
+        return True, "ACTIVE", max(0, int(account.get("max_courses") or MAX_COURSES_PER_USER))
 
 
 def sync_user_profile(user_id: int, username: Optional[str] = None, first_name: Optional[str] = None) -> None:
@@ -1133,14 +1123,11 @@ def get_all_activated_users() -> List[Dict[str, Any]]:
 
 
 def revoke_user_activation(user_id: int) -> bool:
-    """إلغاء تفعيل اشتراك مستخدم"""
-    sql1 = "UPDATE activated_users SET is_active = 0 WHERE user_id = ?"
-    sql2 = "UPDATE tracked_courses SET is_active = 0 WHERE user_id = ?"
+    """Persist an explicit revocation even for legacy key-only subscriptions."""
     with get_db_cursor() as (cursor, is_pg):
-        cursor.execute(_format_sql(sql1, is_pg), (user_id,))
-        rc = cursor.rowcount
-        cursor.execute(_format_sql(sql2, is_pg), (user_id,))
-        return rc > 0
+        cursor.execute(_format_sql("INSERT INTO activated_users (user_id, is_active, max_courses) VALUES (?, 0, 0) ON CONFLICT(user_id) DO UPDATE SET is_active = 0", is_pg), (user_id,))
+        cursor.execute(_format_sql("UPDATE tracked_courses SET is_active = 0 WHERE user_id = ?", is_pg), (user_id,))
+        return True
 
 
 def get_system_stats() -> Dict[str, Any]:

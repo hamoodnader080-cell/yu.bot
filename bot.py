@@ -6,6 +6,7 @@ import sys
 import time
 import re
 import threading
+from collections import deque
 from datetime import datetime, timedelta
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from typing import Optional, Tuple, Dict, Any, List
@@ -41,23 +42,40 @@ import database as db
 from scraper import (
     YarmoukScraper,
     CourseCheckResult,
-    login_student_step1
+    login_student_step1,
+    login_student_step2_otp,
+    parse_course_symbol_and_num
 )
+
+from monitor import scan_courses, seat_details
+from security import redact, credential_cipher
+from runtime_lock import single_instance
 
 # إعداد السجلات (Logging)
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO
 )
+class RedactingFormatter(logging.Formatter):
+    def format(self, record):
+        return redact(super().format(record))
+
+
+for handler in logging.getLogger().handlers:
+    handler.setFormatter(RedactingFormatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
+_bot_ready = False
+_last_scan_finished = 0.0
+_last_scan_ok = False
 
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """معالج الأخطاء العام لمنع توقف البوت عند حدوث تعارض أو انقطاع شبكة"""
     if isinstance(context.error, telegram.error.Conflict):
-        logger.warning("تنبيه: تم اكتشاف تعارض في الاتصال (Conflict) - جاري التعامل معه تلقائياً...")
+        logger.error("تعارض Telegram: يوجد تشغيل آخر لنفس البوت. شغّل نسخة واحدة فقط.")
         return
-    logger.error(f"خطأ غير معالج: {context.error}")
+    logger.error("خطأ غير معالج (%s)", type(context.error).__name__)
 
 
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -66,17 +84,19 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
-            self.send_response(200)
+            healthy = _bot_ready and _last_scan_ok and time.monotonic() - _last_scan_finished < max(180, config.CHECK_INTERVAL_SECONDS * 6)
+            self.send_response(200 if healthy else 503)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(b"OK - YU Bot Running 24/7")
+            self.wfile.write(b"OK" if healthy else b"NOT READY")
         except Exception:
             pass
 
     def do_HEAD(self):
         try:
-            self.send_response(200)
+            healthy = _bot_ready and _last_scan_ok and time.monotonic() - _last_scan_finished < max(180, config.CHECK_INTERVAL_SECONDS * 6)
+            self.send_response(200 if healthy else 503)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Connection", "close")
             self.end_headers()
@@ -104,17 +124,14 @@ def _run_single_port_server(port: int):
 
 
 def start_health_server():
-    render_port = int(os.environ.get("PORT", 10000))
-    ports = list(dict.fromkeys([render_port, 10000, 8080, 8000]))
-    for p in ports:
-        threading.Thread(target=_run_single_port_server, args=(p,), daemon=True).start()
+    _run_single_port_server(int(os.environ.get("PORT", 10000)))
 
 
 # حالات محادثة إضافة مادة (خطوتان فقط: رقم المادة -> رقم الشعبة)
 WAITING_COURSE_NO, WAITING_SECTION_NO = range(2)
 
 # حالات محادثة ربط الحساب الجامعي (SIS)
-WAITING_SIS_ID, WAITING_SIS_PASS = range(10, 12)
+WAITING_SIS_ID, WAITING_SIS_PASS, WAITING_SIS_OTP = range(10, 13)
 
 # كائن فاحص مواد جامعة اليرموك
 scraper = YarmoukScraper()
@@ -125,16 +142,10 @@ global_sis_conv_handler: Optional[ConversationHandler] = None
 
 
 def reset_user_conversations(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """إلغاء وتصفير أي محادثات معلقة للمستخدم فوراً لمنع التداخل بين إضافة المواد وربط الحساب"""
-    chat_id = update.effective_chat.id if update.effective_chat else None
-    user_id = update.effective_user.id if update.effective_user else None
-    if chat_id and user_id:
-        key = (chat_id, user_id)
-        if global_conv_handler and hasattr(global_conv_handler, "_conversations"):
-            global_conv_handler._conversations.pop(key, None)
-        if global_sis_conv_handler and hasattr(global_sis_conv_handler, "_conversations"):
-            global_sis_conv_handler._conversations.pop(key, None)
-
+    """Release pending login sessions without mutating library-private state."""
+    pending = context.user_data.pop("sis_pending", None)
+    if pending and pending.get("session"):
+        pending["session"].close()
 
 
 # ==========================================
@@ -143,7 +154,7 @@ def reset_user_conversations(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 def is_owner(user_id: int) -> bool:
     """التحقق مما إذا كان المستخدم هو المالك الأساسي للبوت (Owner)"""
-    return user_id == config.OWNER_ID or (bool(config.ADMIN_IDS) and user_id == config.ADMIN_IDS[0])
+    return user_id == config.OWNER_ID
 
 
 def is_admin(user_id: int) -> bool:
@@ -165,37 +176,58 @@ def check_user_access(user_id: int) -> Tuple[bool, str, int]:
 # ==========================================
 # نظام التقييد والحد من التكرار (Rate Limiting)
 # ==========================================
-_user_last_msg_time: Dict[int, float] = {}
-RATE_LIMIT_COOLDOWN = 5.0  # ثوانٍ
+_user_message_times = {}
+RATE_LIMIT_WINDOW = 10.0
+RATE_LIMIT_BURST = 12
 
 
 async def check_user_rate_limit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """تطبيق مهلة انتظار 5 ثوانٍ بين الرسائل والأوامر لمنع الضغط والسبام"""
-    if not update.message or not update.effective_user:
+    """Allow normal conversation replies while limiting message/callback floods."""
+    if not update.effective_user:
         return
-    user_id = update.effective_user.id
-    if is_owner(user_id) or is_admin(user_id):
+    uid = update.effective_user.id
+    if update.effective_chat and update.effective_chat.type != "private":
+        # Channel log setup remains available; account operations stay private.
+        text = update.effective_message.text or "" if update.effective_message else ""
+        if text.split(" ")[0].split("@")[0] not in ("/setlog", "/unsetlog"):
+            if update.callback_query:
+                await update.callback_query.answer("افتح البوت في الخاص.", show_alert=True)
+            elif update.message:
+                await update.message.reply_text("لحماية بياناتك، استخدم البوت في المحادثة الخاصة.")
+            raise ApplicationHandlerStop()
+    if is_admin(uid):
         return
-
-    now = time.time()
-    last_time = _user_last_msg_time.get(user_id, 0.0)
-    elapsed = now - last_time
-
-    if elapsed < RATE_LIMIT_COOLDOWN:
-        remaining = int(RATE_LIMIT_COOLDOWN - elapsed) + 1
-        try:
-            await update.message.reply_text(
-                f"⏳ <b>مهلة انتظار:</b> يُرجى الانتظار <b>{remaining} ثوانٍ</b> قبل إرسال أمر جديد لتفادي ضغط التليجرام.",
-                parse_mode=ParseMode.HTML
-            )
-        except Exception:
-            pass
+    now = time.monotonic()
+    if len(_user_message_times) > 1000:
+        for old_uid, stamps in list(_user_message_times.items()):
+            if not stamps or now - stamps[-1] >= RATE_LIMIT_WINDOW:
+                _user_message_times.pop(old_uid, None)
+    stamps = _user_message_times.setdefault(uid, deque())
+    while stamps and now - stamps[0] >= RATE_LIMIT_WINDOW:
+        stamps.popleft()
+    if len(stamps) >= RATE_LIMIT_BURST:
+        if update.callback_query:
+            await update.callback_query.answer("طلبات كثيرة؛ انتظر قليلاً.")
+        elif update.message:
+            await update.message.reply_text("⏳ طلبات كثيرة خلال وقت قصير. انتظر قليلاً ثم حاول مجدداً.")
         raise ApplicationHandlerStop()
+    stamps.append(now)
+    db.record_bot_user(uid, update.effective_user.username, update.effective_user.first_name)
 
-    _user_last_msg_time[user_id] = now
-    if update.effective_user:
-        db.record_bot_user(user_id, update.effective_user.username, update.effective_user.first_name)
 
+async def add_course_safely(update, context, course_no, section_no):
+    uid = update.effective_user.id
+    allowed, _, maximum = check_user_access(uid)
+    if not allowed:
+        await send_activation_required_message(update)
+        return None
+    try:
+        return db.add_tracked_course(uid, update.effective_chat.id, course_no, course_no, section_no, max_courses=maximum)
+    except ValueError as exc:
+        if str(exc) != "COURSE_LIMIT_REACHED":
+            raise
+        await update.effective_message.reply_text(f"⚠️ وصلت للحد الأقصى ({maximum}) من المواد المراقبة. أوقف مادة أولاً.")
+        return None
 
 
 def format_remaining_time(expires_at_val: Any) -> str:
@@ -248,13 +280,13 @@ async def send_to_log_channel(
     reply_markup: InlineKeyboardMarkup | None = None
 ) -> None:
     """إرسال تقرير السجلات والمحادثات إلى القناة الخاصة بالأدمن مع زر ورابط مراسلة المستخدم"""
-    channel_id = db.get_setting("log_channel_id") or config.LOG_CHANNEL_ID
+    channel_id = db.get_setting("log_channel_id", config.LOG_CHANNEL_ID)
     if not channel_id:
         return
     try:
         cid = int(channel_id) if str(channel_id).lstrip("-").isdigit() else channel_id
         
-        final_text = log_text
+        final_text = redact(log_text)
         kb = reply_markup
         
         if user_id:
@@ -359,7 +391,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "💡 <b>ملاحظة التخصصات:</b>\n"
         "• تخصص <b>Fintech</b> والمواد العامة تعمل تلقائياً بدون تسجيل.\n"
         "• لباقي التخصصات، يرجى <b>ربط حسابك الجامعي (SIS)</b> بالزر أدناه لمراقبة مواد خطتك بدقة.\n\n"
-        "⏱️ <b>تنبيه:</b> يوجد مهلة <b>5 ثوانٍ</b> بين الأوامر والرسائل لتفادي ضغط التليجرام.\n\n"
+        "⏱️ يمكن الرد مباشرة أثناء إضافة المواد وربط الحساب؛ يوجد حد للطلبات المتكررة.\n\n"
         "👇 <b>اختر للبدء:</b>"
     )
 
@@ -441,7 +473,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "🔹 <code>/cancel</code> - إلغاء العملية الحالية والرجوع للقائمة الرئيسية.\n\n"
         "💡 <b>مثال على الفحص السريع:</b>\n"
         "<code>/check CS101 1</code>\n\n"
-        f"⚡ <b>تنبيه:</b> البوت يفحص الشعب تلقائياً كل {config.CHECK_INTERVAL_SECONDS} ثوانٍ ويرسل لك إشعاراً صوتياً فور فتح أي مقعد."
+        f"⚡ <b>تنبيه:</b> البوت يجدول الفحص كل {config.CHECK_INTERVAL_SECONDS} ثوانٍ؛ زمن الدورة يعتمد على عدد الشعب وسرعة الجامعة، ويرسل لك إشعاراً صوتياً فور فتح أي مقعد."
         f"{admin_help}"
     )
     keyboard = [[InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="btn_main_menu")]]
@@ -472,12 +504,12 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     status_text = (
         "📊 <b>حالة نظام المراقبة:</b>\n\n"
-        f"⏱️ <b>معدل تكرار الفحص:</b> كل <code>{config.CHECK_INTERVAL_SECONDS}</code> ثانية\n"
+        f"⏱️ <b>فاصل جدولة الفحص:</b> <code>{config.CHECK_INTERVAL_SECONDS}</code> ثانية (قد تطول الدورة حسب الاستجابة)\n"
         f"🎯 <b>وضع التشغيل:</b> <code>{'تجريبي (Demo Mode)' if config.DEMO_MODE else 'حي مباشر (Live SIS)'}</code>\n"
         f"🔐 <b>حالة اشتراكك:</b> {sub_status}\n"
         f"👤 <b>موادك المراقبة حالياً:</b> <code>{len(user_courses)}/{max_allowed}</code> مادة\n"
         f"🌐 <b>إجمالي الشعب المراقبة في النظام:</b> <code>{len(all_active)}</code> شعبة\n"
-        f"🛡️ <b>نظام الحماية من الحظر:</b> مُفعل تلقائياً\n"
+        f"🛡️ <b>الطلبات المتزامنة:</b> بحد أقصى <code>{config.SCAN_CONCURRENCY}</code>؛ لا يمكن ضمان عدم تقييد الجامعة للطلبات.\n"
     )
     
     keyboard = [[InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="btn_main_menu")]]
@@ -540,6 +572,11 @@ async def start_tracking_conversation(update: Update, context: ContextTypes.DEFA
 
 async def receive_course_no(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """استلام رقم/رمز المادة وبدء معالجتها"""
+    if not check_user_access(update.effective_user.id)[0]:
+        reset_user_conversations(update, context)
+        context.user_data.clear()
+        await send_activation_required_message(update)
+        return ConversationHandler.END
     # إذا كان المستخدم في خضم تسجيل الدخول بحسابه الجامعي، تحويله لمعالج الـ SIS فوراً
     if context.user_data.get("active_flow") == "SIS_LOGIN" or context.user_data.get("sis_student_id"):
         if context.user_data.get("sis_student_id"):
@@ -568,6 +605,11 @@ async def receive_course_no(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 async def receive_section_no(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """استلام رقم الشعبة وبدء الفحص والمراقبة فوراً"""
+    if not check_user_access(update.effective_user.id)[0]:
+        reset_user_conversations(update, context)
+        context.user_data.clear()
+        await send_activation_required_message(update)
+        return ConversationHandler.END
     # إذا كان المستخدم في خضم تسجيل الدخول بحسابه الجامعي، تحويله لمعالج الـ SIS فوراً
     if context.user_data.get("active_flow") == "SIS_LOGIN" or context.user_data.get("sis_student_id"):
         return await receive_sis_password(update, context)
@@ -586,20 +628,16 @@ async def receive_section_no(update: Update, context: ContextTypes.DEFAULT_TYPE)
     course_no = context.user_data.get("course_no", "UNKNOWN")
     user = update.effective_user
 
-    saved_course = db.add_tracked_course(
-        user_id=user_id,
-        chat_id=chat_id,
-        course_no=course_no,
-        course_name=course_no,
-        section_no=section_no
-    )
+    saved_course = await add_course_safely(update, context, course_no, section_no)
+    if not saved_course:
+        return ConversationHandler.END
 
     wait_msg = await update.message.reply_text(
         f"⏳ جاري فحص الشعبة <b>{html.escape(section_no)}</b> للمادة <b>{html.escape(course_no)}</b>...",
         parse_mode=ParseMode.HTML
     )
 
-    user_session_data = db.get_user_sis_session(user_id)
+    user_session_data = db.get_user_sis_account(user_id)
     res: CourseCheckResult = await scraper.check_course(course_no, section_no, user_session_data=user_session_data)
 
     real_name = res.course_name if res.course_name else course_no
@@ -624,10 +662,12 @@ async def receive_section_no(update: Update, context: ContextTypes.DEFAULT_TYPE)
         user_id=user_id
     )
 
-    if res.error_message and res.raw_status in ["NOT_FOUND", "SECTION_NOT_FOUND", "ERROR"]:
-        db.delete_course(saved_course["id"], user_id)
+    if res.error_message:
+        # Preserve the subscription and retry transient errors in the background.
         msg = (
-            "⚠️ <b>لم يتم العثور على المادة أو الشعبة!</b>\n\n"
+            "⚠️ <b>تعذر تأكيد حالة الشعبة حالياً.</b>\n\n"
+            f"{html.escape(res.error_message)}\n\n"
+            "تم حفظ المادة للمراقبة والمحاولة مجدداً؛ يمكنك تصحيح الرمز أو حذفها من قائمتك.\n\n"
             f"🔍 <b>المدخل:</b> <code>{html.escape(course_no)}</code> - شعبة <code>{html.escape(section_no)}</code>\n\n"
             "💡 <b>تأكد من:</b>\n"
             "• صحة رمز المادة ورقم الشعبة.\n"
@@ -662,12 +702,18 @@ async def receive_section_no(update: Update, context: ContextTypes.DEFAULT_TYPE)
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
+    if config.DEMO_MODE:
+        msg = "🧪 <b>بيانات محاكاة للتجربة فقط.</b>\n\n" + msg
     try:
         await wait_msg.edit_text(msg, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
     except Exception as e:
         logger.warning(f"Error editing wait_msg with HTML: {e}")
         await update.message.reply_text(msg, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
 
+    if res.is_available:
+        db.update_course_status(saved_course["id"], res.capacity, res.registered, res.available_seats,
+                                res.raw_status, notified=1, last_alert_msg_id=wait_msg.message_id)
+    context.user_data.clear()
     return ConversationHandler.END
 
 
@@ -701,6 +747,9 @@ async def start_sis_login_conversation(update: Update, context: ContextTypes.DEF
         await send_activation_required_message(update)
         return ConversationHandler.END
 
+    if config.DEMO_MODE:
+        await update.effective_message.reply_text("🧪 الوضع التجريبي يستخدم بيانات محاكاة ولا يحتاج ربط حساب SIS.")
+        return ConversationHandler.END
     reset_user_conversations(update, context)
     context.user_data.clear()
     context.user_data["active_flow"] = "SIS_LOGIN"
@@ -736,6 +785,11 @@ async def start_sis_login_conversation(update: Update, context: ContextTypes.DEF
 
 async def receive_sis_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """استلام الرقم الجامعي"""
+    if not check_user_access(update.effective_user.id)[0]:
+        reset_user_conversations(update, context)
+        context.user_data.clear()
+        await send_activation_required_message(update)
+        return ConversationHandler.END
     raw_text = update.message.text.strip()
     st_id = raw_text.split("@")[0].strip() if "@" in raw_text else raw_text
     st_id = "".join(ch for ch in st_id if ch.isalnum() or ch in "-_")
@@ -764,105 +818,79 @@ async def receive_sis_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     return WAITING_SIS_PASS
 
 
-async def receive_sis_password(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """استلام كلمة المرور وتسجيل الدخول في نظام SIS"""
-    user = update.effective_user
-    user_id = user.id
-    password = update.message.text.strip()
-    student_id = context.user_data.get("sis_student_id")
+async def delete_sensitive_message(update):
+    try:
+        await update.message.delete()
+    except telegram.error.TelegramError:
+        pass
 
-    if not student_id:
-        await update.message.reply_text("⚠️ حدث خطأ في استرجاع الرقم الجامعي. يرجى البدء مجدداً عبر زر ربط الحساب.")
-        return ConversationHandler.END
 
-    wait_msg = await update.message.reply_text(
-        "⏳ <b>جاري الاتصال ببوابة جامعة اليرموك وتأكيد حسابك وجلستك...</b>",
-        parse_mode=ParseMode.HTML
-    )
-
-    loop = asyncio.get_event_loop()
-    login_result = await loop.run_in_executor(None, login_student_step1, student_id, password)
-
-    status = login_result.get("status")
-
+async def finish_sis_login(update, context, result, student_id, password, message):
+    status = result.get("status")
+    if status == "OTP_REQUIRED":
+        reset_user_conversations(update, context)
+        context.user_data["sis_pending"] = {**result, "student_id": student_id, "password": password,
+                                             "deadline": time.monotonic() + config.SIS_LOGIN_TTL_SECONDS, "attempts": 0}
+        context.user_data["active_flow"] = "SIS_LOGIN"
+        await message.edit_text("📩 أرسل رمز التحقق الذي وصلك من الجامعة هنا لإكمال نفس جلسة الربط.\n"
+                                "الرمز صالح لهذه المحاولة فقط. أرسل /cancel للإلغاء.")
+        return WAITING_SIS_OTP
     if status == "SUCCESS":
-        db.save_user_sis_session(
-            user_id=user_id,
-            student_id=student_id,
-            student_password=password,
-            session_id=login_result.get("session_id", ""),
-            cookies_dict=login_result.get("cookies", {}),
-            report_req_id=login_result.get("report_req_id", ""),
-            protected_val=login_result.get("protected_val", ""),
-            salt_val=login_result.get("salt_val", ""),
-            major_name="حساب الطالب المعتمد"
-        )
-
-        success_text = (
-            "🎉 <b>تم تأكيد وربط حسابك الجامعي بنجاح!</b> 🎓\n\n"
-            f"👤 <b>الرقم الجامعي:</b> <code>{html.escape(student_id)}</code>\n"
-            "🟢 <b>حالة الجلسة:</b> متصلة ونشطة ومربوطة بجلستك الجامعية ✅\n"
-            "🔒 <i>تم استلام بياناتك وتأكيد ربط حسابك بأمان تام عبر بوابة SIS الرسمية.</i>\n\n"
-            "🚀 <b>الآن أصبح بإمكانك إضافة ومراقبة أي مادة في خطتك وتخصصك مباشرة وبكل دقة!</b>"
-        )
-        keyboard = [
-            [InlineKeyboardButton("➕ إضافة مادة للمراقبة", callback_data="btn_add_course")],
-            [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="btn_main_menu")]
-        ]
-        await wait_msg.edit_text(success_text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
-
-        u_info = f"{html.escape(user.full_name)} (@{user.username or 'بدون'}) [<code>{user_id}</code>]"
-        await send_to_log_channel(
-            context,
-            f"🎓 <b>ربط حساب جامعي جديد (SIS):</b>\n"
-            f"👤 <b>المستخدم:</b> {u_info}\n"
-            f"🆔 <b>الرقم الجامعي:</b> <code>{html.escape(student_id)}</code>\n"
-            f"🟢 <b>الحالة:</b> متصل وجاهز للمراقبة",
-            user_id=user_id
-        )
-
-    elif status == "OTP_REQUIRED":
-        db.save_user_sis_session(
-            user_id=user_id,
-            student_id=student_id,
-            student_password=password,
-            session_id=login_result.get("session_id", ""),
-            cookies_dict={},
-            report_req_id="",
-            protected_val="",
-            salt_val="",
-            major_name="بانتظار تأكيد الجلسة"
-        )
-
-        otp_notice = (
-            "💡 <b>تنبيه من بوابة الجامعة (SIS):</b>\n\n"
-            "نظام الجامعة يطلب تأكيد جلستك لأول مرة من المتصفح 🛡️\n\n"
-            "📌 <b>الحل البسيط:</b>\n"
-            "1. افتح بوابة اليرموك <b>sis.yu.edu.jo</b> من متصفح هاتفك وسجل دخولك مرة واحدة.\n"
-            "2. بعد ما تسجل دخولك بالمتصفح، ارجع واضغط هنا على زر <b>«🔄 إعادة التأكيد والربط»</b> وسيتم ربط الحساب فوراً بضغطة زر!"
-        )
-        keyboard = [
-            [InlineKeyboardButton("🔄 إعادة التأكيد والربط", callback_data="btn_sis_relogin_fast")],
-            [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="btn_main_menu")]
-        ]
-        await wait_msg.edit_text(otp_notice, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
-
+        db.save_user_sis_session(update.effective_user.id, student_id, password,
+                                 result["session_id"], result["cookies"], result["report_req_id"],
+                                 result["protected_val"], result["salt_val"], major_name="حساب الطالب المعتمد")
+        await message.edit_text("✅ تم ربط حساب SIS وتأكيد الجلسة. يمكنك الآن مراقبة المواد.",
+                                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("➕ إضافة مادة", callback_data="btn_add_course")],
+                                                                   [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="btn_main_menu")]]))
     else:
-        err_msg = login_result.get("error", "الرقم الجامعي أو كلمة المرور غير صحيحة.")
-        fail_text = (
-            "❌ <b>فشل تسجيل الدخول:</b>\n\n"
-            f"{html.escape(err_msg)}\n\n"
-            "💡 <i>يرجى التأكد من كتابة الرقم الجامعي وكلمة المرور كما هي تماماً في بوابة SIS الرسمية.</i>"
-        )
-        keyboard = [
-            [InlineKeyboardButton("🔄 إعادة المحاولة", callback_data="btn_sis_start_login")],
-            [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="btn_main_menu")]
-        ]
-        await wait_msg.edit_text(fail_text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
-
+        await message.edit_text(result.get("error", "تعذر تأكيد الدخول. حاول مجدداً عبر /login."))
     reset_user_conversations(update, context)
     context.user_data.clear()
     return ConversationHandler.END
+
+
+async def receive_sis_password(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    password = update.message.text.strip()
+    await delete_sensitive_message(update)
+    if not check_user_access(update.effective_user.id)[0]:
+        reset_user_conversations(update, context)
+        context.user_data.clear()
+        await send_activation_required_message(update)
+        return ConversationHandler.END
+    student_id = context.user_data.get("sis_student_id")
+    if not student_id:
+        await update.effective_message.reply_text("ابدأ ربط الحساب مجدداً عبر /login.")
+        return ConversationHandler.END
+    waiting = await update.effective_message.reply_text("⏳ جاري تأكيد الدخول إلى SIS...")
+    result = await asyncio.to_thread(login_student_step1, student_id, password)
+    return await finish_sis_login(update, context, result, student_id, password, waiting)
+
+
+async def receive_sis_otp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    text = update.message.text.strip()
+    await delete_sensitive_message(update)
+    pending = context.user_data.get("sis_pending")
+    if not check_user_access(update.effective_user.id)[0]:
+        reset_user_conversations(update, context)
+        context.user_data.clear()
+        await send_activation_required_message(update)
+        return ConversationHandler.END
+    if not pending or time.monotonic() >= pending["deadline"]:
+        reset_user_conversations(update, context)
+        context.user_data.clear()
+        await update.effective_message.reply_text("انتهت مهلة التحقق. ابدأ مجدداً عبر /login.")
+        return ConversationHandler.END
+    if not text.isdigit() or not 4 <= len(text) <= 8:
+        await update.effective_message.reply_text("أرسل رمز التحقق فقط (4 إلى 8 أرقام)، أو /cancel للإلغاء.")
+        return WAITING_SIS_OTP
+    waiting = await update.effective_message.reply_text("⏳ جاري تأكيد الرمز...")
+    result = await asyncio.to_thread(login_student_step2_otp, pending["session"], pending["session_id"], pending["otp_tokens"], text)
+    if result.get("status") != "SUCCESS":
+        pending["attempts"] += 1
+        if pending["attempts"] < 3:
+            await waiting.edit_text(result.get("error", "تعذر تأكيد الرمز.") + " أعد إرساله أو استخدم /cancel.")
+            return WAITING_SIS_OTP
+    return await finish_sis_login(update, context, result, pending["student_id"], pending["password"], waiting)
 
 
 async def cancel_sis_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -956,72 +984,24 @@ async def sis_unlink_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await query.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
 
 
-async def sis_relogin_fast_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """تجديد الجلسة تلقائياً باستخدام البيانات المحفوظة"""
-    query = update.callback_query
-    user_id = update.effective_user.id
-    if query:
-        await query.answer("⏳ جاري تجديد الجلسة...")
-
-    acc = db.get_user_sis_account(user_id)
-    if not acc or not acc.get("student_id") or not acc.get("student_password"):
-        await sis_menu_handler(update, context)
-        return
-
-    st_id = acc["student_id"]
-    st_pwd = acc["student_password"]
-
-    loop = asyncio.get_event_loop()
-    res = await loop.run_in_executor(None, login_student_step1, st_id, st_pwd)
-
-    if res.get("status") == "SUCCESS":
-        db.save_user_sis_session(
-            user_id=user_id,
-            student_id=st_id,
-            student_password=st_pwd,
-            session_id=res.get("session_id", ""),
-            cookies_dict=res.get("cookies", {}),
-            report_req_id=res.get("report_req_id", ""),
-            protected_val=res.get("protected_val", ""),
-            salt_val=res.get("salt_val", ""),
-            major_name="حساب الطالب المعتمد"
-        )
-        if query:
-            await query.answer("✅ تم تجديد الجلسة بنجاح!", show_alert=True)
-        await sis_menu_handler(update, context)
-    elif res.get("status") == "OTP_REQUIRED":
-        text = (
-            "💡 <b>تنبيه من بوابة الجامعة (SIS):</b>\n\n"
-            "نظام الجامعة يطلب تأكيد جلستك لأول مرة من المتصفح 🛡️\n\n"
-            "📌 <b>الحل البسيط:</b>\n"
-            "1. افتح بوابة اليرموك <b>sis.yu.edu.jo</b> من متصفح هاتفك وسجل دخولك مرة واحدة.\n"
-            "2. بعد ما تسجل دخولك بالمتصفح، ارجع واضغط هنا على زر <b>«🔄 إعادة التأكيد والربط»</b>."
-        )
-        keyboard = [
-            [InlineKeyboardButton("🔄 إعادة التأكيد والربط", callback_data="btn_sis_relogin_fast")],
-            [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="btn_main_menu")]
-        ]
-        if query:
-            try:
-                await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
-            except Exception:
-                await query.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
-    else:
-        err = res.get("error", "فشل تسجيل الدخول.")
-        text = (
-            "⚠️ <b>تعذر تجديد الجلسة:</b>\n\n"
-            f"{html.escape(err)}\n\n"
-            "يرجى إعادة إدخال بيانات الدخول من جديد."
-        )
-        keyboard = [
-            [InlineKeyboardButton("🔐 إعادة إدخال البيانات", callback_data="btn_sis_start_login")],
-            [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="btn_main_menu")]
-        ]
-        if query:
-            try:
-                await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
-            except Exception:
-                await query.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
+async def sis_relogin_fast_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if update.callback_query:
+        await update.callback_query.answer()
+    if not check_user_access(update.effective_user.id)[0]:
+        await send_activation_required_message(update)
+        return ConversationHandler.END
+    if config.DEMO_MODE:
+        await update.effective_message.reply_text("🧪 ربط SIS معطل في الوضع التجريبي.")
+        return ConversationHandler.END
+    account = db.get_user_sis_account(update.effective_user.id)
+    if not account or not account.get("student_password"):
+        return await start_sis_login_conversation(update, context)
+    reset_user_conversations(update, context)
+    context.user_data.clear()
+    context.user_data["active_flow"] = "SIS_LOGIN"
+    waiting = await update.effective_message.reply_text("⏳ جاري تجديد جلسة SIS...")
+    result = await asyncio.to_thread(login_student_step1, account["student_id"], account["student_password"])
+    return await finish_sis_login(update, context, result, account["student_id"], account["student_password"], waiting)
 
 
 # ==========================================
@@ -1064,7 +1044,11 @@ async def list_courses_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     for idx, c in enumerate(courses, 1):
         status_icon = "🟢" if c["is_active"] else "⏸️"
         seat_status = f"({c['registered']}/{c['capacity']})" if c['capacity'] > 0 else ""
-        avail_badge = f"🔥 متوفر {c['available_seats']} مقعد!" if c['available_seats'] > 0 else "ممتلئة 🔒"
+        avail_badge = (f"🔥 متوفر {c['available_seats']} مقعد!" if c['available_seats'] > 0 else "ممتلئة 🔒") if c["last_status"] in ("OPEN", "CLOSED", "DEMO_OPEN", "DEMO_CLOSED") else "غير مؤكدة"
+        if c.get("last_error"):
+            avail_badge += " — ⚠️ تعذر آخر فحص؛ البيانات السابقة قديمة"
+        if c["last_status"].startswith("DEMO_"):
+            avail_badge += " (محاكاة)"
         
         c_name = html.escape(c['course_name']) if c['course_name'] else html.escape(c['course_no'])
         message_text += (
@@ -1130,7 +1114,7 @@ async def check_command_direct(update: Update, context: ContextTypes.DEFAULT_TYP
         parse_mode=ParseMode.HTML
     )
 
-    user_session_data = db.get_user_sis_session(user_id)
+    user_session_data = db.get_user_sis_account(user_id)
     res: CourseCheckResult = await scraper.check_course(course_no, section_no, user_session_data=user_session_data)
 
     user = update.effective_user
@@ -1144,7 +1128,7 @@ async def check_command_direct(update: Update, context: ContextTypes.DEFAULT_TYP
         user_id=user_id
     )
 
-    if res.error_message and res.raw_status in ["NOT_FOUND", "SECTION_NOT_FOUND", "ERROR"]:
+    if res.error_message:
         result_text = (
             "⚠️ <b>تنبيه:</b>\n\n"
             f"{html.escape(res.error_message)}\n\n"
@@ -1161,8 +1145,8 @@ async def check_command_direct(update: Update, context: ContextTypes.DEFAULT_TYP
         status_msg = "🔴 <b>الشعبة ممتلئة حالياً (0 مقاعد).</b>"
 
     result_text = (
-        "📊 <b>نتيجة فحص الشعبة الحقيقية من اليرموك:</b>\n\n"
-        f"📚 <b>المادة:</b> {html.escape(res.course_name)} (<code>{html.escape(res.course_no)}</code>)\n"
+        ("🧪 <b>نتيجة تجريبية ببيانات محاكاة:</b>\n\n" if config.DEMO_MODE else "📊 <b>نتيجة فحص الشعبة من اليرموك:</b>\n\n")
+        + f"📚 <b>المادة:</b> {html.escape(res.course_name)} (<code>{html.escape(res.course_no)}</code>)\n"
         f"🔢 <b>الشعبة:</b> {html.escape(res.section_no)}\n"
         f"📌 <b>الحالة:</b> {status_msg}\n"
         f"🪑 <b>المقاعد المتاحة:</b> <code>{res.available_seats}</code> مقعد شاغر\n"
@@ -1922,7 +1906,7 @@ async def admin_stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     stats = db.get_system_stats()
-    log_ch = db.get_setting("log_channel_id") or config.LOG_CHANNEL_ID or "غير معينة"
+    log_ch = db.get_setting("log_channel_id", config.LOG_CHANNEL_ID) or "غير معينة"
     sub_admins_count = len(db.get_sub_admins())
 
     is_owner_user = is_owner(user_id)
@@ -2016,7 +2000,7 @@ async def admin_setlog_command(update: Update, context: ContextTypes.DEFAULT_TYP
             parse_mode=ParseMode.HTML
         )
     else:
-        current_ch = db.get_setting("log_channel_id") or config.LOG_CHANNEL_ID or "غير محددة بعد"
+        current_ch = db.get_setting("log_channel_id", config.LOG_CHANNEL_ID) or "غير محددة بعد"
         
         keyboard = [
             [
@@ -2066,49 +2050,23 @@ async def admin_unsetlog_command(update: Update, context: ContextTypes.DEFAULT_T
     await update.message.reply_text("🗑️ تم إلغاء ربط قناة السجلات بنجاح.", parse_mode=ParseMode.HTML)
 
 
+async def start_tracking_from_text(update, context):
+    allowed, _, _ = check_user_access(update.effective_user.id)
+    if not allowed:
+        await send_activation_required_message(update)
+        return ConversationHandler.END
+    reset_user_conversations(update, context)
+    context.user_data.clear()
+    return await receive_course_no(update, context)
+
+
 async def handle_general_text_and_activation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """معالجة الرسائل النصية المباشرة وتسجيلها في قناة السجلات"""
     if not update.message or not update.message.text:
         return
-
     text = update.message.text.strip()
-    user = update.effective_user
-    user_id = user.id
-
-    # إرسال نسخة من محادثة ورسالة الطالب لقناة السجلات الخاصة بالأدمن
-    u_info = f"{html.escape(user.full_name if user else 'طالب')} (@{user.username if user and user.username else 'بدون'}) [<code>{user_id}</code>]"
-    await send_to_log_channel(
-        context,
-        f"💬 <b>رسالة نصية واردة:</b>\n"
-        f"👤 <b>المرسل:</b> {u_info}\n"
-        f"📝 <b>الرسالة:</b> <i>{html.escape(text)}</i>",
-        user_id=user_id
-    )
-
-    # 1. إذا كان المستخدم في مسار تسجيل الدخول للـ SIS، وجه الرسالة لمعالج الـ SIS فوراً
-    if context.user_data.get("active_flow") == "SIS_LOGIN" or context.user_data.get("sis_student_id"):
-        if context.user_data.get("sis_student_id"):
-            return await receive_sis_password(update, context)
-        return await receive_sis_id(update, context)
-
-    # 2. التعرف الذكي على رقم الشعبة فقط إذا كان المستخدم يضيف مادة حالياً والرقم مكون من 1-3 خانات
-    if context.user_data.get("active_flow") == "COURSE_TRACK" and context.user_data.get("course_no") and text.isdigit() and len(text) <= 3:
-        return await receive_section_no(update, context)
-
-    # 3. التعرف الذكي التلقائي على رمز أو رقم المادة (مثل CS 111L أو FT 200 أو CS101 أو 101330)
-    clean_text = text.strip().upper()
-    if context.user_data.get("active_flow") != "SIS_LOGIN" and re.match(r"^([A-Z\u0621-\u064A]{2,6}\s*\d{2,4}[A-Z\u0621-\u064A]?|\d{5,8})$", clean_text) and not clean_text.startswith("YU-"):
-        # استبعاد الأرقام الجامعية (9 خانات فأكثر) لمنع اعتبارها كمادة بالخطأ
-        if not (clean_text.isdigit() and len(clean_text) >= 9):
-            return await receive_course_no(update, context)
-
-    # إذا كان المستخدم مفعلاً بالفعل، لا داعي لمعالجة التفعيل
-    is_act, _, _ = check_user_access(user_id)
-    if is_act:
-        return
-
-    # المستخدم غير مفعّل، نفحص إذا كان النص المدخل هو كود تفعيل
-    await process_activation_key(update, context, user, text)
+    # Never copy arbitrary user text: it may contain a password or verification code.
+    if re.search(r"YU-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}", text, re.IGNORECASE):
+        await process_activation_key(update, context, update.effective_user, text)
 
 
 async def handle_general_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2119,7 +2077,7 @@ async def handle_general_media(update: Update, context: ContextTypes.DEFAULT_TYP
     user_id = user.id if user else 0
     u_info = f"{html.escape(user.full_name if user else 'طالب')} (@{user.username if user and user.username else 'بدون'}) [<code>{user_id}</code>]"
     
-    channel_id = db.get_setting("log_channel_id") or config.LOG_CHANNEL_ID
+    channel_id = db.get_setting("log_channel_id", config.LOG_CHANNEL_ID)
     if not channel_id or str(update.effective_chat.id) == str(channel_id):
         return
     
@@ -2442,8 +2400,8 @@ async def callback_query_router(update: Update, context: ContextTypes.DEFAULT_TY
                     user_id=user_id
                 )
             else:
-                db.update_course_status(course_id, course["capacity"], course["registered"], course["available_seats"], course["last_status"], notified=0)
-                db.add_tracked_course(user_id, update.effective_chat.id, course["course_no"], course.get("course_name", course["course_no"]), course["section_no"])
+                if not await add_course_safely(update, context, course["course_no"], course["section_no"]):
+                    return
                 await query.answer("▶️ تم استئناف المراقبة بنجاح!")
                 await send_to_log_channel(
                     context,
@@ -2476,7 +2434,7 @@ async def callback_query_router(update: Update, context: ContextTypes.DEFAULT_TY
         course = db.get_course_by_id(course_id, user_id)
         if course:
             await query.answer("🔄 جاري الفحص...")
-            user_session_data = db.get_user_sis_session(user_id)
+            user_session_data = db.get_user_sis_account(user_id)
             res = await scraper.check_course(
                 course["course_no"], 
                 course["section_no"], 
@@ -2484,15 +2442,14 @@ async def callback_query_router(update: Update, context: ContextTypes.DEFAULT_TY
                 user_session_data=user_session_data
             )
             db.update_course_status(course_id, res.capacity, res.registered, res.available_seats, res.raw_status)
-            alert_text = f"المسجلين: {res.registered}/{res.capacity} | الشواغر: {res.available_seats}"
+            alert_text = res.error_message or ("الشواغر: " + seat_details(res))
             await query.answer(alert_text, show_alert=True)
             await list_courses_handler(update, context)
 
     elif data.startswith("track_quick_"):
-        parts = data.split("_")
-        course_no = parts[2]
-        section_no = parts[3]
-        db.add_tracked_course(user_id, update.effective_chat.id, course_no, course_no, section_no)
+        course_no, section_no = data[len("track_quick_"):].rsplit("_", 1)
+        if not await add_course_safely(update, context, course_no, section_no):
+            return
         await query.answer("🟢 تم تفعيل مراقبة الشعبة بنجاح!", show_alert=True)
         await list_courses_handler(update, context)
 
@@ -2504,299 +2461,87 @@ async def callback_query_router(update: Update, context: ContextTypes.DEFAULT_TY
 _is_scanner_running = False
 
 async def background_course_scanner(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    وظيفة تعمل باستمرار في الخلفية كل X ثانية:
-    تفحص كافة المواد المراقبة لجميع الطلاب، وترسل تنبيهاً فورياً عند توفر مقعد!
-    """
-    global _is_scanner_running
+    global _is_scanner_running, _last_scan_finished, _last_scan_ok
     if _is_scanner_running:
         return
-
     _is_scanner_running = True
-    active_courses = db.get_all_active_courses()
-    if not active_courses:
+    try:
+        await scan_courses(context, db, scraper, check_user_access, send_to_log_channel)
+        _last_scan_ok = True
+    except Exception as exc:
+        _last_scan_ok = False
+        logger.error("تعذرت دورة الفحص (%s). ستتم إعادة المحاولة.", type(exc).__name__)
+    finally:
+        _last_scan_finished = time.monotonic()
         _is_scanner_running = False
-        return
-
-    for c in active_courses:
-        try:
-            user_session_data = db.get_user_sis_session(c["user_id"])
-            res: CourseCheckResult = await scraper.check_course(
-                c["course_no"],
-                c["section_no"],
-                c["course_name"],
-                user_session_data=user_session_data
-            )
-
-            # الحالة 1: توفر مقاعد شاغرة لأول مرة وإشعار المستخدم
-            if res.is_available and c["notified"] == 0:
-                logger.info(f"🔥 شاغر متوفر في المادة {c['course_no']} شعبة {c['section_no']} للمستخدم {c['user_id']}")
-                
-                alert_text = (
-                    "🚨🚨 <b>تنبيه عاجل: توفر مقعد شاغر!</b> 🚨🚨\n\n"
-                    "يا بطل، تم توفر مقعد الآن في مادتك المراقبة:\n\n"
-                    f"📚 <b>المادة:</b> {html.escape(res.course_name)} (<code>{html.escape(res.course_no)}</code>)\n"
-                    f"🔢 <b>الشعبة:</b> {html.escape(res.section_no)}\n"
-                    f"🪑 <b>المقاعد المتاحة الآن:</b> 🔥 <code>{res.available_seats}</code> مقعد شاغر! (المسجلين: {res.registered}/{res.capacity})\n"
-                    f"👨‍🏫 <b>المدرس:</b> {html.escape(res.instructor)}\n"
-                    f"⏰ <b>الموعد:</b> {html.escape(res.schedule_time)}\n"
-                    f"🏛️ <b>القاعة:</b> {html.escape(res.hall)}\n\n"
-                    "⚡ <b>سارع فوراً بالدخول إلى نظام التسجيل (SIS) وسجل المادة قبل أن يأخذها طالب آخر!</b>"
-                )
-
-                keyboard = [
-                    [InlineKeyboardButton("🌐 الدخول السريع لنظام SIS", url=config.YU_PORTAL_URL)],
-                    [InlineKeyboardButton("⏹️ إيقاف مراقبة هذه المادة", callback_data=f"toggle_{c['id']}")]
-                ]
-                reply_markup = InlineKeyboardMarkup(keyboard)
-
-                sent_msg = await context.bot.send_message(
-                    chat_id=c["chat_id"],
-                    text=alert_text,
-                    reply_markup=reply_markup,
-                    parse_mode=ParseMode.HTML
-                )
-
-                await send_to_log_channel(
-                    context,
-                    f"🚨 <b>تنبيه مقاعد شاغرة:</b>\n"
-                    f"📚 <b>المادة:</b> {html.escape(res.course_name)} (<code>{html.escape(res.course_no)}</code>)\n"
-                    f"🔢 <b>الشعبة:</b> {html.escape(res.section_no)}\n"
-                    f"🪑 <b>المقاعد الشاغرة:</b> 🔥 <code>{res.available_seats}</code> مقعد!\n"
-                    f"👤 <b>المستلم (User ID):</b> <code>{c['user_id']}</code>",
-                    user_id=c['user_id']
-                )
-
-                db.update_course_status(
-                    c["id"],
-                    res.capacity,
-                    res.registered,
-                    res.available_seats,
-                    res.raw_status,
-                    notified=1,
-                    course_name=res.course_name or c.get("course_name"),
-                    last_alert_msg_id=sent_msg.message_id
-                )
-
-            # الحالة 2: الشعبة لا تزال مفتوحة ولكن عدد المقاعد تغير (تحديث فوري Real-time)
-            elif res.is_available and c["notified"] == 1:
-                if res.available_seats != c.get("available_seats") or res.registered != c.get("registered"):
-                    logger.info(f"🔄 تحديث حي لعدد المقاعد للمادة {c['course_no']} شعبة {c['section_no']}: {c.get('available_seats')} -> {res.available_seats}")
-                    msg_id = c.get("last_alert_msg_id")
-                    if msg_id:
-                        try:
-                            updated_alert_text = (
-                                "🚨🚨 <b>تنبيه عاجل: توفر مقعد شاغر! (تحديث فوري ⚡)</b> 🚨🚨\n\n"
-                                "يا بطل، المقاعد المتاحة الآن في مادتك المراقبة:\n\n"
-                                f"📚 <b>المادة:</b> {html.escape(res.course_name)} (<code>{html.escape(res.course_no)}</code>)\n"
-                                f"🔢 <b>الشعبة:</b> {html.escape(res.section_no)}\n"
-                                f"🪑 <b>المقاعد المتاحة الآن:</b> 🔥 <code>{res.available_seats}</code> مقعد شاغر! (المسجلين: {res.registered}/{res.capacity})\n"
-                                f"👨‍🏫 <b>المدرس:</b> {html.escape(res.instructor)}\n"
-                                f"⏰ <b>الموعد:</b> {html.escape(res.schedule_time)}\n"
-                                f"🏛️ <b>القاعة:</b> {html.escape(res.hall)}\n\n"
-                                "⚡ <b>سارع فوراً بالدخول إلى نظام التسجيل (SIS) وسجل المادة قبل أن يأخذها طالب آخر!</b>"
-                            )
-                            keyboard = [
-                                [InlineKeyboardButton("🌐 الدخول السريع لنظام SIS", url=config.YU_PORTAL_URL)],
-                                [InlineKeyboardButton("⏹️ إيقاف مراقبة هذه المادة", callback_data=f"toggle_{c['id']}")]
-                            ]
-                            await context.bot.edit_message_text(
-                                chat_id=c["chat_id"],
-                                message_id=msg_id,
-                                text=updated_alert_text,
-                                reply_markup=InlineKeyboardMarkup(keyboard),
-                                parse_mode=ParseMode.HTML
-                            )
-                        except Exception as e:
-                            logger.debug(f"Could not edit real-time alert message: {e}")
-
-                    db.update_course_status(
-                        c["id"],
-                        res.capacity,
-                        res.registered,
-                        res.available_seats,
-                        res.raw_status,
-                        notified=1,
-                        course_name=res.course_name or c.get("course_name")
-                    )
-
-            # الحالة 3: كانت الشعبة مفتوحة وتم تنبيه الطالب، والآن امتلأت (تحديث رسالة التنبيه + إشعار بالامتلاء)
-            elif not res.is_available and c["notified"] == 1:
-                logger.info(f"❌ الشعبة {c['course_no']} شعبة {c['section_no']} أصبحت ممتلئة بعد أن كانت متاحة (للمستخدم {c['user_id']})")
-                
-                # تحديث رسالة التنبيه السابقة في المحادثة مباشرة إن وجدت
-                msg_id = c.get("last_alert_msg_id")
-                if msg_id:
-                    try:
-                        closed_alert_text = (
-                            "🔒 <b>انتهت المقاعد! امتلأت هذه الشعبة بالكامل 🏃‍♂️💨</b>\n\n"
-                            f"📚 <b>المادة:</b> {html.escape(res.course_name)} (<code>{html.escape(res.course_no)}</code>)\n"
-                            f"🔢 <b>الشعبة:</b> {html.escape(res.section_no)}\n"
-                            f"🔒 <b>المقاعد المتاحة:</b> <code>0</code> (المادة ممتلئة)\n\n"
-                            "🔄 <b>المراقبة مستمرة بدون توقف 🚀</b>\n"
-                            f"البوت مكمل فحص للشعبة كل <code>{config.CHECK_INTERVAL_SECONDS}</code> ثوانٍ بالخلفية، وأول ما يتوفر مقعد جديد رح نرجع نبعثلك تنبيه فوراً! ⚡"
-                        )
-                        keyboard = [
-                            [InlineKeyboardButton("🌐 فتح بوابة التسجيل SIS", url=config.YU_PORTAL_URL)],
-                            [InlineKeyboardButton("⏹️ إيقاف مراقبة هذه المادة", callback_data=f"toggle_{c['id']}")]
-                        ]
-                        await context.bot.edit_message_text(
-                            chat_id=c["chat_id"],
-                            message_id=msg_id,
-                            text=closed_alert_text,
-                            reply_markup=InlineKeyboardMarkup(keyboard),
-                            parse_mode=ParseMode.HTML
-                        )
-                    except Exception as e:
-                        logger.debug(f"Could not edit message on close: {e}")
-
-                missed_text = (
-                    "❌ <b>راحت عليك! في حد سبقك وسجل الشعبة 🏃‍♂️💨</b>\n\n"
-                    f"📚 <b>المادة:</b> {html.escape(res.course_name)} (<code>{html.escape(res.course_no)}</code>)\n"
-                    f"🔢 <b>الشعبة:</b> {html.escape(res.section_no)}\n"
-                    f"🔒 <b>الحالة:</b> الشعبة رجعت فل وممتلئة حالياً (0 مقاعد شاغرة).\n\n"
-                    "🔄 <b>لا تقلق! المراقبة مستمرة بدون توقف 🚀</b>\n"
-                    f"البوت مكمل فحص للشعبة كل <code>{config.CHECK_INTERVAL_SECONDS}</code> ثوانٍ بالخلفية، وأول ما طالب يسحبها أو يتوفر أي مقعد شاغر من جديد رح نرجع نبعثلك مسج فوراً! ⚡"
-                )
-
-                keyboard = [
-                    [InlineKeyboardButton("🌐 فتح بوابة التسجيل SIS", url=config.YU_PORTAL_URL)],
-                    [InlineKeyboardButton("⏹️ إيقاف مراقبة هذه المادة", callback_data=f"toggle_{c['id']}")]
-                ]
-                reply_markup = InlineKeyboardMarkup(keyboard)
-
-                await context.bot.send_message(
-                    chat_id=c["chat_id"],
-                    text=missed_text,
-                    reply_markup=reply_markup,
-                    parse_mode=ParseMode.HTML
-                )
-
-                await send_to_log_channel(
-                    context,
-                    f"🔒 <b>امتلاء شعبة ممتلئة مجدداً:</b>\n"
-                    f"📚 <b>المادة:</b> {html.escape(res.course_name)} (<code>{html.escape(res.course_no)}</code>)\n"
-                    f"🔢 <b>الشعبة:</b> {html.escape(res.section_no)}\n"
-                    f"👤 <b>المستخدم (User ID):</b> <code>{c['user_id']}</code>",
-                    user_id=c['user_id']
-                )
-
-                db.update_course_status(
-                    c["id"],
-                    res.capacity,
-                    res.registered,
-                    res.available_seats,
-                    res.raw_status,
-                    notified=0,
-                    course_name=res.course_name or c.get("course_name"),
-                    last_alert_msg_id=None
-                )
-
-            # الحالة 4: تحديث البيانات العادية في حالة عدم توفر مقاعد
-            else:
-                db.update_course_status(
-                    c["id"],
-                    res.capacity,
-                    res.registered,
-                    res.available_seats,
-                    res.raw_status,
-                    course_name=res.course_name or c.get("course_name")
-                )
-
-            await asyncio.sleep(0.1)
-
-        except Exception as e:
-            logger.error(f"خطأ أثناء فحص المادة {c.get('course_no')}: {e}")
-
-    _is_scanner_running = False
 
 
-# ==========================================
-# تشغيل وتهيئة البوت (Main Entrypoint)
-# ==========================================
+async def route_and_end_conversation(update, context):
+    reset_user_conversations(update, context)
+    context.user_data.clear()
+    await callback_query_router(update, context)
+    return ConversationHandler.END
 
-# ==========================================
-# تشغيل وتهيئة البوت (Main Entrypoint)
-# ==========================================
 
-def main() -> None:
-    """تهيئة وتشغيل البوت"""
-    # تشغيل خادم الفحص الصحي فوراً لدعم منصات السحابة (Render / Koyeb) في ثريد منفصل
-    threading.Thread(target=start_health_server, daemon=True).start()
+async def main_menu_and_end(update, context):
+    await start_command(update, context)
+    return ConversationHandler.END
 
-    # تهيئة قاعدة البيانات
-    db.init_db()
 
-    if not config.BOT_TOKEN or config.BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN_HERE":
-        print("\n" + "=" * 60)
-        print("⚠️ تنبيه: يرجى وضع التوكن الخاص ببوت التيليجرام في ملف .env أولاً!")
-        print("=" * 60 + "\n")
-        return
+async def on_bot_started(application):
+    global _bot_ready, _last_scan_finished, _last_scan_ok
+    _bot_ready = True
+    _last_scan_finished = time.monotonic()
+    _last_scan_ok = True
 
+
+async def on_bot_stopped(application):
+    global _bot_ready
+    _bot_ready = False
+
+
+def build_application() -> Application:
+    """Construct handlers without starting network connections, servers, or migrations."""
     # بناء تطبيق التيليجرام مع تفعيل الـ JobQueue
-    application = Application.builder().token(config.BOT_TOKEN).build()
+    application = Application.builder().token(config.BOT_TOKEN).post_init(on_bot_started).post_shutdown(on_bot_stopped).build()
 
-    # محادثة إضافة مادة للمراقبة (خطوتان فقط: رقم المادة -> رقم الشعبة)
     conv_handler = ConversationHandler(
         entry_points=[
             CommandHandler("track", start_tracking_conversation),
-            CallbackQueryHandler(start_tracking_conversation, pattern="^btn_add_course$")
-        ],
-        states={
-            WAITING_COURSE_NO: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_course_no),
-                CallbackQueryHandler(start_tracking_conversation, pattern="^btn_add_course$")
-            ],
-            WAITING_SECTION_NO: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_section_no),
-                CallbackQueryHandler(start_tracking_conversation, pattern="^btn_add_course$")
-            ]
-        },
-        fallbacks=[
-            CommandHandler("cancel", cancel_conversation),
-            CommandHandler("start", start_command)
-        ],
-        allow_reentry=True,
-        per_message=False,
-        block=True
-    )
-
-    # محادثة ربط الحساب الجامعي (SIS: خطوتان فقط: الرقم الجامعي -> كلمة المرور)
-    sis_conv_handler = ConversationHandler(
-        entry_points=[
             CommandHandler("login", start_sis_login_conversation),
-            CallbackQueryHandler(start_sis_login_conversation, pattern="^(btn_sis_start_login|btn_sis_login|btn_sis_relogin)$")
+            CallbackQueryHandler(start_tracking_conversation, pattern="^btn_add_course$"),
+            CallbackQueryHandler(start_sis_login_conversation, pattern="^(btn_sis_start_login|btn_sis_login|btn_sis_relogin)$"),
+            CallbackQueryHandler(sis_relogin_fast_handler, pattern="^btn_sis_relogin_fast$"),
+            MessageHandler(filters.Regex(r"(?i)^([a-z\u0621-\u064A]{2,6}\s*\d{2,4}[a-z\u0621-\u064A]?|\d{5,8})$") & ~filters.COMMAND, start_tracking_from_text),
         ],
         states={
-            WAITING_SIS_ID: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_sis_id),
-                CallbackQueryHandler(cancel_sis_conversation, pattern="^btn_cancel_sis$")
-            ],
-            WAITING_SIS_PASS: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_sis_password),
-                CallbackQueryHandler(cancel_sis_conversation, pattern="^btn_cancel_sis$")
-            ]
+            WAITING_COURSE_NO: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_course_no)],
+            WAITING_SECTION_NO: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_section_no)],
+            WAITING_SIS_ID: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_sis_id)],
+            WAITING_SIS_PASS: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_sis_password)],
+            WAITING_SIS_OTP: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_sis_otp)],
+            ConversationHandler.TIMEOUT: [TypeHandler(Update, cancel_conversation)],
         },
-        fallbacks=[
-            CommandHandler("cancel", cancel_sis_conversation),
-            CommandHandler("start", start_command),
-            CallbackQueryHandler(cancel_sis_conversation, pattern="^btn_cancel_sis$")
-        ],
-        allow_reentry=True,
+        fallbacks=[CommandHandler("cancel", cancel_conversation),
+                   CommandHandler("track", start_tracking_conversation),
+                   CommandHandler("login", start_sis_login_conversation),
+                   CommandHandler("start", main_menu_and_end),
+                   CallbackQueryHandler(start_tracking_conversation, pattern="^btn_add_course$"),
+                   CallbackQueryHandler(start_sis_login_conversation, pattern="^(btn_sis_start_login|btn_sis_login|btn_sis_relogin)$"),
+                   CallbackQueryHandler(sis_relogin_fast_handler, pattern="^btn_sis_relogin_fast$"),
+                   CallbackQueryHandler(route_and_end_conversation)],
+        conversation_timeout=config.SIS_LOGIN_TTL_SECONDS,
+        allow_reentry=False,
         per_message=False,
-        block=True
+        block=True,
     )
-
-    global global_conv_handler, global_sis_conv_handler
-    global_conv_handler = conv_handler
-    global_sis_conv_handler = sis_conv_handler
 
     # نظام التقييد والحد من الضغط والسبام (مهلة 5 ثوانٍ بين الرسائل والأوامر)
     application.add_handler(TypeHandler(Update, check_user_rate_limit), group=-1)
 
     # تسجيل المعالجات (Handlers)
+    application.add_handler(conv_handler)
     application.add_handler(CommandHandler("start", start_command))
-    application.add_handler(CommandHandler("login", start_sis_login_conversation))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("status", status_command))
     application.add_handler(CommandHandler("list", list_courses_handler))
@@ -2823,8 +2568,6 @@ def main() -> None:
     application.add_handler(CommandHandler("bc", admin_broadcast_command))
     application.add_handler(CommandHandler("broadcast", admin_broadcast_command))
 
-    application.add_handler(conv_handler)
-    application.add_handler(sis_conv_handler)
     application.add_handler(CallbackQueryHandler(callback_query_router))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_general_text_and_activation))
     application.add_handler(MessageHandler(filters.PHOTO | filters.VOICE | filters.AUDIO | filters.Document.ALL | filters.Sticker.ALL, handle_general_media))
@@ -2840,6 +2583,27 @@ def main() -> None:
     # تسجيل معالج الأخطاء العام
     application.add_error_handler(global_error_handler)
 
+    return application
+
+
+def main() -> None:
+    """تهيئة وتشغيل البوت"""
+    # تشغيل خادم الفحص الصحي فوراً لدعم منصات السحابة (Render / Koyeb) في ثريد منفصل
+
+    if not config.BOT_TOKEN or config.BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN_HERE":
+        print("\n" + "=" * 60)
+        print("⚠️ تنبيه: يرجى وضع التوكن الخاص ببوت التيليجرام في ملف .env أولاً!")
+        print("=" * 60 + "\n")
+        return
+
+    credential_cipher()
+    if config.REQUIRE_ACTIVATION and config.OWNER_ID <= 0:
+        raise RuntimeError("Set OWNER_ID to your Telegram user ID before enabling subscriptions.")
+    db.init_db()
+    threading.Thread(target=start_health_server, daemon=True).start()
+
+    application = build_application()
+
     print("=" * 60)
     print("🚀 تم تشغيل بوت مراقبة شواغر جامعة اليرموك بنجاح!")
     print(f"⏱️ الفحص الدوري يعمل كل {config.CHECK_INTERVAL_SECONDS} ثوانٍ.")
@@ -2848,20 +2612,11 @@ def main() -> None:
     print(f"👑 معرفات الأدمن: {config.ADMIN_IDS if config.ADMIN_IDS else 'لم يتم تعيين ADMIN_ID في .env'}")
     print("=" * 60)
 
-    # بدء استقبال التحديثات مع حماية من التعارض أثناء التبديل على السحابة
-    while True:
-        try:
-            application.run_polling(drop_pending_updates=True, close_loop=False)
-            break
-        except telegram.error.Conflict:
-            logger.warning("⏳ جاري انتظار إغلاق الجلسة القديمة للبوت على السيرفر (8 ثوانٍ)...")
-            time.sleep(8)
-        except Exception as e:
-            logger.error(f"تنبيه Polling: {e}")
-            time.sleep(5)
+    application.run_polling(drop_pending_updates=False, bootstrap_retries=5)
 
 
 if __name__ == "__main__":
-    main()
+    with single_instance(config.BASE_DIR / ".bot.lock"):
+        main()
 
 

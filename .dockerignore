@@ -12,3 +12,8 @@ venv
 env
 .idea
 .vscode
+.local-backups
+*.key
+seed_data.json
+tests
+.bot.lock

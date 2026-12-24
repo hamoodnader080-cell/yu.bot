@@ -2,6 +2,8 @@ import asyncio
 import logging
 import json
 import re
+import threading
+import time
 from typing import Dict, Any, Optional, Tuple, List
 import requests
 from bs4 import BeautifulSoup
@@ -103,6 +105,8 @@ class YarmoukScraper:
     """
 
     def __init__(self):
+        self._lock_guard = threading.Lock()
+        self._session_locks = {}
         self.session = requests.Session()
         self.session_id = SIS_SESSION_ID or ""
         self.report_req_id = ""
@@ -117,173 +121,30 @@ class YarmoukScraper:
                     self.session.cookies.set(k.strip(), v.strip(), domain="sis.yu.edu.jo")
 
     def auto_relogin(self) -> bool:
-        """
-        تسجيل الدخول التلقائي في نظام SIS واستخراج معرف التقرير (ajaxIdentifier)
-        والتوكنز المحمية (pPageItemsProtected و pSalt) بشكل حي وديناميكي بالكامل.
-        """
+        """Renew only the configured central account, retaining its exact OTP session."""
+        if DEMO_MODE:
+            return True
         if not STUDENT_ID or not STUDENT_PASSWORD:
-            logger.warning("لم يتم تعيين STUDENT_PASSWORD في .env للتسجيل التلقائي.")
             return False
-
-        try:
-            logger.info("🔄 جاري تجديد جلسة نظام SIS واستخراج التوكنز الحية...")
-            login_url = f"{YU_PORTAL_URL}/ords/r/sis/sis/login"
-            headers_get = {
-                "User-Agent": USER_AGENT,
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-            }
-            r = self.session.get(login_url, headers=headers_get, timeout=REQUEST_TIMEOUT)
-            soup = BeautifulSoup(r.text, "html.parser")
-
-            p_instance = soup.find("input", {"id": "pInstance"})
-            p_sub_id = soup.find("input", {"id": "pPageSubmissionId"})
-            p_salt = soup.find("input", {"id": "pSalt"})
-            p_prot = soup.find("input", {"id": "pPageItemsProtected"})
-
-            inst_val = p_instance["value"] if p_instance else ""
-            sub_val = p_sub_id["value"] if p_sub_id else ""
-            salt_val = p_salt["value"] if p_salt else ""
-            prot_val = p_prot["value"] if p_prot else ""
-
-            login_payload = {
-                "p_flow_id": "1010",
-                "p_flow_step_id": "9999",
-                "p_instance": inst_val,
-                "p_page_submission_id": sub_val,
-                "p_request": "LOGIN",
-                "p_reload_on_submit": "S",
-                "p_json": json.dumps({
-                    "pageItems": {
-                        "itemsToSubmit": [
-                            {"n": "P9999_USERNAME", "v": STUDENT_ID},
-                            {"n": "P9999_PASSWORD", "v": STUDENT_PASSWORD},
-                            {"n": "P9999_REMEMBER", "v": ["Y"]}
-                        ],
-                        "protected": prot_val,
-                        "rowVersion": "",
-                        "formRegionChecksums": []
-                    },
-                    "salt": salt_val
-                })
-            }
-
-            post_url = f"{YU_PORTAL_URL}/ords/wwv_flow.accept?p_context=sis/login/{inst_val}"
-            headers_post = {
-                "User-Agent": USER_AGENT,
-                "Referer": r.url,
-                "Origin": YU_PORTAL_URL,
-                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
-            }
-            resp_login = self.session.post(post_url, data=login_payload, headers=headers_post, timeout=REQUEST_TIMEOUT, allow_redirects=True)
-
-            m_new = re.search(r"session=(\d+)", resp_login.text) or re.search(r"session=(\d+)", resp_login.url)
-            self.session_id = m_new.group(1) if m_new else inst_val
-
-            # فحص ما إذا كانت الصفحة تتطلب تفعيل رمز التحقق (صفحة 9990 في نظام SIS)
-            r_verify_check = self.session.get(
-                f"{YU_PORTAL_URL}/ords/r/sis/sis/home?session={self.session_id}",
-                headers=headers_get,
-                timeout=REQUEST_TIMEOUT
-            )
-            
-            is_otp_page = (
-                "تفعيل رمز التحقق" in r_verify_check.text or
-                "P9990_OTP_CODE" in r_verify_check.text or
-                "page-9990" in r_verify_check.text
-            )
-
-            if is_otp_page:
-                logger.info("📩 نظام SIS يطلب رمز التحقق (OTP). جاري مراقبة البريد الإلكتروني لاستخراج الرمز تلقائياً...")
-                
-                if not EMAIL_USER or not EMAIL_PASSWORD:
-                    logger.error("❌ لم يتم ضبط EMAIL_USER أو EMAIL_PASSWORD في ملف .env لقراءة رمز التحقق تلقائياً!")
-                else:
-                    otp_code, otp_err = fetch_latest_yu_otp(
-                        email_user=EMAIL_USER,
-                        email_password=EMAIL_PASSWORD,
-                        imap_host=EMAIL_HOST,
-                        imap_port=EMAIL_PORT,
-                        max_wait_seconds=60,
-                        poll_interval=3
-                    )
-                    
-                    if otp_code:
-                        logger.info(f"🔑 تم التقاط رمز التحقق بنجاح: {otp_code} | جاري إرساله للـ SIS...")
-                        soup_otp = BeautifulSoup(r_verify_check.text, "html.parser")
-                        
-                        p_sub_otp = soup_otp.find("input", {"id": "pPageSubmissionId"})
-                        p_salt_otp = soup_otp.find("input", {"id": "pSalt"})
-                        p_prot_otp = soup_otp.find("input", {"id": "pPageItemsProtected"})
-                        
-                        sub_otp_val = p_sub_otp["value"] if p_sub_otp else sub_val
-                        salt_otp_val = p_salt_otp["value"] if p_salt_otp else salt_val
-                        prot_otp_val = p_prot_otp["value"] if p_prot_otp else prot_val
-
-                        otp_payload = {
-                            "p_flow_id": "1010",
-                            "p_flow_step_id": "9990",
-                            "p_instance": self.session_id,
-                            "p_page_submission_id": sub_otp_val,
-                            "p_request": "CONFIRM_OTP_BTN",
-                            "p_reload_on_submit": "S",
-                            "p_json": json.dumps({
-                                "pageItems": {
-                                    "itemsToSubmit": [
-                                        {"n": "P9990_OTP_CODE", "v": otp_code},
-                                        {"n": "P9990_STEP", "v": "2"},
-                                        {"n": "P9990_ACTION", "v": ""},
-                                        {"n": "P9990_OTP_METHOD", "v": "EMAIL"}
-                                    ],
-                                    "protected": prot_otp_val,
-                                    "rowVersion": "",
-                                    "formRegionChecksums": []
-                                },
-                                "salt": salt_otp_val
-                            })
-                        }
-                        
-                        post_otp_url = f"{YU_PORTAL_URL}/ords/wwv_flow.accept?p_context=sis/%D8%AA%D9%81%D8%B9%D9%8A%D9%84-%D8%B1%D9%85%D8%B2-%D8%A7%D9%84%D8%AA%D8%AD%D9%82%D9%82/{self.session_id}"
-                        resp_confirm = self.session.post(
-                            post_otp_url,
-                            data=otp_payload,
-                            headers=headers_post,
-                            timeout=REQUEST_TIMEOUT,
-                            allow_redirects=True
-                        )
-                        logger.info("✅ تم إرسال وتأكيد رمز التحقق في نظام SIS.")
-                    else:
-                        logger.warning(f"⚠️ فشل استخراج رمز التحقق من البريد: {otp_err}")
-
-            logger.info(f"✅ تم الدخول بنجاح! Session ID: {self.session_id}")
-
-            # زيارة صفحة معلومات القاعات للحصول على التوكنز ومعرف التقرير الحي
-            class_url = f"{YU_PORTAL_URL}/ords/r/sis/sis/class-rooms-information?session={self.session_id}"
-            r_class = self.session.get(class_url, headers=headers_get, timeout=REQUEST_TIMEOUT)
-            soup_class = BeautifulSoup(r_class.text, "html.parser")
-
-            p_prot_c = soup_class.find("input", {"id": "pPageItemsProtected"})
-            p_salt_c = soup_class.find("input", {"id": "pSalt"})
-            self.protected_val = p_prot_c["value"] if p_prot_c else ""
-            self.salt_val = p_salt_c["value"] if p_salt_c else ""
-
-            # استخراج معرف تقرير Faceted Search الحي
-            m_rep = re.search(r'apex\.widget\.report\.init\(["\']faceted_search["\'],\s*["\']([^"\']+)["\']', r_class.text)
-            if not m_rep:
-                m_rep = re.search(r'["\']ajaxIdentifier["\']:\s*["\'](UkVHSU9OIFRZUEV-fjI1NDE4MDkwMTU3MjA5NTE1MA[A-Za-z0-9\-\\_]+)["\']', r_class.text)
-
-            if m_rep:
-                rep_id_raw = m_rep.group(1)
-                rep_id = rep_id_raw.encode().decode('unicode-escape')
-                self.report_req_id = f"PLUGIN={rep_id}" if not rep_id.startswith("PLUGIN=") else rep_id
-                logger.info("✅ تم استخراج التوكنز ومعرف التقرير الحي بنجاح.")
-                return True
-            else:
-                logger.warning("لم يتم العثور على ajaxIdentifier للتقرير في صفحة معلومات الشعب.")
-                return False
-
-        except Exception as e:
-            logger.error(f"خطأ أثناء محاولة التجديد التلقائي: {e}")
+        requested_after = time.time()
+        result = login_student_step1(STUDENT_ID, STUDENT_PASSWORD)
+        if result.get("status") == "OTP_REQUIRED" and EMAIL_USER and EMAIL_PASSWORD:
+            code, _ = fetch_latest_yu_otp(EMAIL_USER, EMAIL_PASSWORD, EMAIL_HOST, EMAIL_PORT,
+                                        max_wait_seconds=60, not_before=requested_after)
+            if code:
+                result = login_student_step2_otp(result["session"], result["session_id"], result["otp_tokens"], code)
+        if result.get("status") != "SUCCESS":
+            pending = result.get("session")
+            if pending:
+                pending.close()
             return False
+        self.session.cookies.clear()
+        self.session.cookies.update(result["cookies"])
+        self.session_id = result["session_id"]
+        self.report_req_id = result["report_req_id"]
+        self.protected_val = result["protected_val"]
+        self.salt_val = result["salt_val"]
+        return True
 
     async def check_course(
         self, 
@@ -296,7 +157,17 @@ class YarmoukScraper:
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(None, self._sync_check_course, course_no, section_no, course_name, True, user_session_data)
 
-    def _sync_check_course(
+    def _sync_check_course(self, course_no, section_no, course_name="", retry_on_fail=True, user_session_data=None):
+        if DEMO_MODE:
+            return CourseCheckResult(course_no, str(section_no), course_name or course_no,
+                                     available_seats=1, raw_status="DEMO_OPEN")
+        key = (user_session_data.get("user_id"), user_session_data.get("student_id")) if user_session_data else ("central",)
+        with self._lock_guard:
+            lock = self._session_locks.setdefault(key, threading.RLock())
+        with lock:
+            return self._check_course_locked(course_no, section_no, course_name, retry_on_fail, user_session_data)
+
+    def _check_course_locked(
         self, 
         course_no: str, 
         section_no: str, 
@@ -311,7 +182,9 @@ class YarmoukScraper:
         target_protected_val = self.protected_val
         target_salt_val = self.salt_val
 
-        if user_session_data and user_session_data.get("session_id") and user_session_data.get("report_req_id"):
+        if user_session_data:
+            if not user_session_data.get("session_id") or not user_session_data.get("report_req_id"):
+                return CourseCheckResult(course_no, section_no, course_name, raw_status="SESSION_EXPIRED", error_message="جلسة حسابك غير مكتملة. أعد ربط حساب SIS.")
             u_sess = requests.Session()
             u_cookies = user_session_data.get("cookies") or {}
             for k, v in u_cookies.items():
@@ -388,53 +261,33 @@ class YarmoukScraper:
         try:
             resp = target_session.post(ajax_url, headers=headers, data=payload, timeout=REQUEST_TIMEOUT)
             
-            # إذا انتهت الجلسة أو حدث خطأ في التطبيق
-            is_error_response = (
-                resp.status_code != 200 or 
-                "session expired" in resp.text.lower() or 
-                "login" in resp.text.lower() or 
-                '"error"' in resp.text
-            )
-
-            if is_error_response:
+            session_expired = (resp.status_code in (401, 403) or
+                               "session expired" in resp.text.lower() or
+                               "P9999_USERNAME" in resp.text or "P9990_OTP_CODE" in resp.text)
+            if session_expired:
                 if user_session_data:
-                    try:
-                        u_id = user_session_data.get("user_id")
-                        st_id = user_session_data.get("student_id")
-                        st_pwd = user_session_data.get("student_password")
-                        if u_id and st_id and st_pwd:
-                            # محاولة تجديد جلسة الطالب تلقائياً ببياناته المحفوظة
-                            logger.info(f"🔄 محاولة تجديد جلسة الطالب {st_id} تلقائياً...")
-                            login_res = login_student_step1(st_id, st_pwd)
-                            if login_res.get("status") == "SUCCESS":
-                                import database as db
-                                db.save_user_sis_session(
-                                    user_id=u_id,
-                                    student_id=st_id,
-                                    student_password=st_pwd,
-                                    session_id=login_res["session_id"],
-                                    cookies_dict=login_res["cookies"],
-                                    report_req_id=login_res["report_req_id"],
-                                    protected_val=login_res["protected_val"],
-                                    salt_val=login_res["salt_val"]
-                                )
-                                logger.info(f"✅ تم تجديد جلسة الطالب {st_id} بنجاح وإعادة الفحص فوراً!")
-                                updated_session_data = db.get_user_sis_session(u_id)
-                                return self._sync_check_course(course_no, section_no, course_name, retry_on_fail=False, user_session_data=updated_session_data)
-
-                        if u_id:
-                            import database as db
-                            db.set_user_sis_session_expired(u_id, st_id)
-                            logger.info(f"🔴 تم تعيين جلسة الطالب {st_id} كمنتهية الصلاحية (فاصل)")
-                    except Exception as ex:
-                        logger.error(f"خطأ في معالجة جلسة الطالب: {ex}")
-
-                    logger.warning("انتهت جلسة الطالب الخاصة، التحويل للجلسة المركزية...")
-                    return self._sync_check_course(course_no, section_no, course_name, retry_on_fail=True, user_session_data=None)
-                elif retry_on_fail:
-                    logger.warning("انتهت الجلسة المركزية، جاري تجديد التوكنز وإعادة المحاولة...")
-                    if self.auto_relogin():
-                        return self._sync_check_course(course_no, section_no, course_name, retry_on_fail=False)
+                    import database as db
+                    uid = user_session_data.get("user_id")
+                    student_id = user_session_data.get("student_id")
+                    password = user_session_data.get("student_password")
+                    if retry_on_fail and uid and student_id and password:
+                        renewal = login_student_step1(student_id, password)
+                        if renewal.get("status") == "SUCCESS":
+                            db.save_user_sis_session(uid, student_id, password, renewal["session_id"], renewal["cookies"],
+                                                     renewal["report_req_id"], renewal["protected_val"], renewal["salt_val"],
+                                                     major_name=user_session_data.get("major_name", ""))
+                            renewed = db.get_user_sis_account(uid, student_id)
+                            return self._sync_check_course(course_no, section_no, course_name, False, renewed)
+                        if renewal.get("session"):
+                            renewal["session"].close()
+                    if uid:
+                        db.set_user_sis_session_expired(uid, student_id)
+                    return CourseCheckResult(course_no, section_no, course_name, raw_status="SESSION_EXPIRED", error_message="انتهت جلسة حساب SIS. يرجى تجديد الربط.")
+                if retry_on_fail and self.auto_relogin():
+                    return self._sync_check_course(course_no, section_no, course_name, False)
+                return CourseCheckResult(course_no, section_no, course_name, raw_status="SESSION_EXPIRED", error_message="تعذر تجديد جلسة بوابة الجامعة.")
+            if resp.status_code != 200 or '"error"' in resp.text:
+                return CourseCheckResult(course_no, section_no, course_name, raw_status="ERROR", error_message="تعذر الحصول على بيانات الجامعة حالياً. ستستمر إعادة المحاولة.")
 
             soup = BeautifulSoup(resp.text, "html.parser")
             tables = soup.find_all("table")
@@ -452,13 +305,19 @@ class YarmoukScraper:
                     if cells[0] == "رمز المساق" or cells[4] == "الشعبة":
                         continue
 
+                    row_code = re.sub(r"\s+", "", cells[0]).upper()
+                    row_number = cells[1].strip().upper()
+                    if row_number != cre_no.upper() or (cre_code and row_code != cre_code):
+                        continue
                     matched_course_desc = cells[2]
-                    row_sec = cells[4]
-                    if row_sec == sec_clean:
+                    row_sec = cells[4].strip()
+                    if row_sec.lstrip("0") == sec_clean.lstrip("0"):
                         instructor = cells[11] if len(cells) > 11 else "غير محدد"
                         from_time = cells[12] if len(cells) > 12 else ""
                         to_time = cells[13] if len(cells) > 13 else ""
-                        avail_str = cells[15] if len(cells) > 15 else "0"
+                        if len(cells) <= 15:
+                            return CourseCheckResult(course_no, section_no, course_name, raw_status="PARSE_ERROR", error_message="تغيّر تنسيق جدول الجامعة؛ لم يتم تأكيد عدد المقاعد.")
+                        avail_str = cells[15].strip().replace(",", "")
                         hall = cells[16] if len(cells) > 16 else ""
                         method = cells[17] if len(cells) > 17 else ""
 
@@ -473,10 +332,22 @@ class YarmoukScraper:
                         time_str = f"{days_str} {from_time} - {to_time}".strip()
                         full_hall = f"{hall} ({method})".strip(" ()") if method else hall
 
-                        avail_seats = 0
-                        digits = re.findall(r"\d+", avail_str)
-                        if digits:
-                            avail_seats = int(digits[0])
+                        if not re.fullmatch(r"-?\d+", avail_str):
+                            return CourseCheckResult(course_no, section_no, course_name, raw_status="PARSE_ERROR", error_message="لم يتم تأكيد عدد المقاعد من جدول الجامعة.")
+                        avail_seats = max(0, int(avail_str))
+                        # Capacity/registration counts are unknown unless supplied by named columns.
+                        capacity = registered = 0
+                        headers_row = table.find("tr")
+                        headers_text = [cell.get_text(" ", strip=True) for cell in headers_row.find_all(["th", "td"])] if headers_row else []
+                        for index, label in enumerate(headers_text):
+                            if index >= len(cells) or not cells[index].isdigit():
+                                continue
+                            if label in ("السعة", "سعة الشعبة", "الحد الأعلى"):
+                                capacity = int(cells[index])
+                            elif label in ("المسجلين", "عدد المسجلين"):
+                                registered = int(cells[index])
+                        if capacity and not registered and avail_seats <= capacity:
+                            registered = capacity - avail_seats
 
                         is_open = avail_seats > 0
                         status_text = "OPEN" if is_open else "CLOSED"
@@ -485,8 +356,8 @@ class YarmoukScraper:
                             course_no=f"{cells[0]} {cells[1]}",
                             section_no=sec_clean,
                             course_name=matched_course_desc or course_name,
-                            capacity=50,
-                            registered=50 - avail_seats if avail_seats <= 50 else 0,
+                            capacity=capacity,
+                            registered=registered,
                             available_seats=avail_seats,
                             is_available=is_open,
                             instructor=instructor,
@@ -515,14 +386,18 @@ class YarmoukScraper:
             )
 
         except Exception as e:
-            logger.error(f"خطأ أثناء فحص الشعبة: {e}")
+            logger.warning("فشل الاتصال بجدول الجامعة (%s)", type(e).__name__)
             return CourseCheckResult(
                 course_no=display_code,
                 section_no=sec_clean,
                 course_name=course_name or display_code,
                 raw_status="ERROR",
-                error_message=f"حدث خطأ أثناء الاتصال بالنظام: {str(e)}"
+                error_message="تعذر الاتصال ببوابة الجامعة حالياً. ستستمر إعادة المحاولة."
             )
+
+        finally:
+            if target_session is not self.session:
+                target_session.close()
 
 
 # ====================================================================
@@ -538,6 +413,8 @@ def login_student_step1(student_id: str, student_password: str) -> Dict[str, Any
     - {"status": "INVALID_CREDENTIALS", "error": "..."}
     - {"status": "ERROR", "error": "..."}
     """
+    if DEMO_MODE:
+        return {"status": "ERROR", "error": "ربط SIS غير متاح في الوضع التجريبي."}
     session = requests.Session()
     headers_get = {
         "User-Agent": USER_AGENT,
@@ -589,6 +466,8 @@ def login_student_step1(student_id: str, student_password: str) -> Dict[str, Any
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
         }
         resp_login = session.post(post_url, data=login_payload, headers=headers_post, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+        if r.status_code != 200 or resp_login.status_code != 200:
+            return {"status": "ERROR", "error": "بوابة الجامعة غير متاحة حالياً."}
 
         m_new = re.search(r"session=(\d+)", resp_login.url) or re.search(r"session=(\d+)", resp_login.text)
         session_id = m_new.group(1) if m_new else inst_val
@@ -617,19 +496,21 @@ def login_student_step1(student_id: str, student_password: str) -> Dict[str, Any
         )
 
         if is_otp_page:
-            logger.info(f"📩 نظام SIS يتطلب تفعيل رمز التحقق (OTP) للطالب {student_id}")
-            return {
-                "status": "OTP_REQUIRED",
-                "session_id": session_id,
-                "error": "نظام الجامعة يطلب تأكيد جلستك لأول مرة من المتصفح."
-            }
+            otp_page = r_home.text if any(marker in r_home.text for marker in ("P9990_OTP_CODE", "page-9990", "تفعيل رمز التحقق")) else resp_login.text
+            otp_soup = BeautifulSoup(otp_page, "html.parser")
+            def token(name):
+                element = otp_soup.find("input", {"id": name})
+                return element.get("value", "") if element else ""
+            return {"status": "OTP_REQUIRED", "session_id": token("pInstance") or session_id,
+                    "session": session, "otp_tokens": {"sub_val": token("pPageSubmissionId"),
+                    "prot_val": token("pPageItemsProtected"), "salt_val": token("pSalt")}}
 
         # في حال تم تسجيل الدخول مباشرة بدون طلب OTP
         tokens = _extract_classrooms_tokens(session, session_id)
         if tokens:
             return {
                 "status": "SUCCESS",
-                "session_id": session_id,
+                "session_id": tokens.get("session_id", session_id),
                 "cookies": session.cookies.get_dict(),
                 "report_req_id": tokens["report_req_id"],
                 "protected_val": tokens["protected_val"],
@@ -643,14 +524,16 @@ def login_student_step1(student_id: str, student_password: str) -> Dict[str, Any
         return {"status": "INVALID_CREDENTIALS", "error": "تعذر تسجيل الدخول. يرجى التأكد من الرقم الجامعي وكلمة المرور."}
 
     except Exception as e:
-        logger.error(f"خطأ أثناء login_student_step1: {e}")
-        return {"status": "ERROR", "error": str(e)}
+        logger.warning("SIS login failed (%s)", type(e).__name__)
+        return {"status": "ERROR", "error": "تعذر الاتصال ببوابة الجامعة. يرجى المحاولة لاحقاً."}
 
 
 def login_student_step2_otp(session: requests.Session, session_id: str, otp_tokens: Dict[str, str], otp_code: str) -> Dict[str, Any]:
     """
     الخطوة 2: إرسال رمز التحقق OTP الذي أرسله الطالب وتأكيد تفعيل الجلسة
     """
+    if DEMO_MODE:
+        return {"status": "ERROR", "error": "التحقق من SIS غير متاح في الوضع التجريبي."}
     headers_post = {
         "User-Agent": USER_AGENT,
         "Referer": f"{YU_PORTAL_URL}/ords/r/sis/sis/home?session={session_id}",
@@ -755,8 +638,8 @@ def login_student_step2_otp(session: requests.Session, session_id: str, otp_toke
             return {"status": "INVALID_OTP", "error": "تعذر تأكيد الدخول. يرجى إعادة إرسال الرمز والمحاولة مجدداً."}
 
     except Exception as e:
-        logger.error(f"خطأ أثناء login_student_step2_otp: {e}")
-        return {"status": "ERROR", "error": str(e)}
+        logger.warning("SIS verification failed (%s)", type(e).__name__)
+        return {"status": "ERROR", "error": "تعذر تأكيد رمز التحقق حالياً. حاول مجدداً."}
 
 
 def _extract_classrooms_tokens(session: requests.Session, session_id: str) -> Optional[Dict[str, str]]:

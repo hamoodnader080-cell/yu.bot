@@ -14,10 +14,11 @@ if not exist .env (
     exit /b
 )
 
-echo [*] جاري تنظيف وإغلاق أي عمليات سابقة للبوت...
-taskkill /F /IM python.exe 2>nul >nul
-
 echo [*] جاري تشغيل البوت المحدث...
-python bot.py
+if exist .venv\Scripts\python.exe (
+    .venv\Scripts\python.exe bot.py
+) else (
+    python bot.py
+)
 
 pause
